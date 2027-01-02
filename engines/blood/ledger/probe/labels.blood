@@ -1,0 +1,63 @@
+namespace admission
+
+// Pass a modified copy to exactly one public entry point. All setup uses
+// the verified original; setup failures cannot satisfy an INTEGRITY test.
+priv fn drift(root: str, app: stage.Stage, operation: str, field: str, label: str) needs { ledger.Os, ledger.Sql, std.sys.Clock } fails { ledger.Error } {
+    let changed = app.clone()
+    match field {
+        "app" => { changed.app_id = label.clone() }
+        "revision" => { changed.revision_id = label.clone() }
+        _ => fail fault()
+    }
+    if changed.app_id == app.app_id && changed.revision_id == app.revision_id { fail fault() }
+    let input = codec.decode(r#"{"path":"/candidate"}"#) ?? fail fault()
+    let item = ledger.prepare(app, "check", "candidate", input) ?? fail fault()
+    match operation {
+        "preflight" => { let _ = ledger.preflight(root, changed)? }
+        "prepare" => { let _ = ledger.prepare(changed, "check", "candidate", input)? }
+        "initialize" => {
+            let p = ledger.initialize(root, changed, item)?
+            ledger.unlock(p)
+        }
+        "publish" => {
+            let p = ledger.initialize(root, app, item) ?? fail fault()
+            defer { ledger.unlock(p) }
+            ledger.publish(p, changed)?
+        }
+        "open" | "readonly" => {
+            let store = ledger.open(root, changed, operation == "open")?
+            ledger.close(store)
+        }
+        _ => {
+            let store = ledger.open(root, app, true) ?? fail fault()
+            defer { ledger.close(store) }
+            let view = ledger.inspect(store, app, "check") ?? fail fault()
+            match operation {
+                "observe" => { let _ = ledger.observe(store, changed)? }
+                "inspect" => { let _ = ledger.inspect(store, changed, "check")? }
+                "ready" => { let _ = ledger.ready(store, changed, view.owner)? }
+                "acquire" => { let _ = ledger.acquire(store, changed, view.owner, .None)? }
+                "replace" => { let _ = ledger.acquire(store, changed, view.owner, .Some(view.owner.epoch))? }
+                "draining" => ledger.draining(store, changed, view.owner, view.head)?
+                "release" => ledger.release(store, changed, view.owner, view.head)?
+                "begin_admission" => { let _ = ledger.begin_admission(store, changed, item, view.owner)? }
+                "commit" => {
+                    let pending = ledger.begin_admission(store, app, item, view.owner) ?? fail fault()
+                    if pending.replayed { fail fault() }
+                    try {
+                        ledger.commit(store, changed, item, pending)?
+                    } catch {
+                        e => {
+                            // Must be able to begin a new snapshot on this
+                            // connection, not just roll back on close.
+                            let _ = ledger.observe(store, app) ?? fail fault()
+                            fail e
+                        }
+                    }
+                }
+                _ => fail fault()
+            }
+        }
+    }
+    fail fault()
+}

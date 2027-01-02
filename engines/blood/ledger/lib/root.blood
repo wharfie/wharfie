@@ -1,0 +1,429 @@
+namespace ledger
+
+@derive(Copy)
+@repr(transparent) priv struct Stream { priv raw: u64 }
+
+pub extern service Os {
+    fn claim() -> u64 = "wf_dir_claim"
+    fn held() -> u64 = "wf_dir_held"
+    fn drop(key: u64) -> i32 = "wf_dir_drop"
+    fn ms() -> i64 = "wf_dir_ms"
+    fn wait_until(ms: i64) -> i32 = "wf_dir_wait"
+    fn open(dir: i32, path: [u8], flags: i32, mode: i32, resolve: i32) -> i32 = "wf_dir_open"
+    fn stat(dir: i32, path: std.ffi.CStr, flags: i32, mut dev: u64, mut ino: u64, mut mode: u32, mut uid: u32, mut links: u64) -> i32 = "wf_dir_stat"
+    fn uid() -> u32 = "getuid"
+    fn stream(fd: i32) -> Option<Stream> = "fdopendir"
+    fn next(d: Stream, mut error: i32) -> Option<std.ffi.CStr> = "wf_dir_next"
+    fn end(d: Stream) -> i32 = "closedir"
+    fn flock(fd: i32, op: i32) -> i32 = "flock"
+    fn close(fd: i32) -> i32 = "close"
+    fn fsync(fd: i32) -> i32 = "fsync"
+    fn chmod(fd: i32, mode: u32) -> i32 = "fchmod"
+    fn pread(fd: i32, mut bytes: [u8], used: u64, offset: i64) -> i64 = "wf_dir_pread"
+    fn seek(fd: i32, offset: i64, origin: i32) -> i64 = "lseek"
+    fn write(fd: i32, data: [u8]) -> i64 = "wf_dir_write"
+    fn link(from: i32, src: [u8], to: i32, dst: std.ffi.CStr, flags: i32) -> i32 = "wf_dir_link"
+    fn random(mut bytes: [u8]) -> i64 = "wf_dir_random"
+}
+
+priv const AT_CWD: i32 = -100
+priv const NO_LINKS: i32 = 4 // RESOLVE_NO_SYMLINKS, including ancestors
+priv const DIRECTORY: i32 = 0xb0000 // O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+priv const TEMPORARY: i32 = 0x490002 // O_TMPFILE | O_RDWR | O_CLOEXEC
+
+// A disappeared binding, invalid path, non-directory component or symlink
+// contradicts the selected layout. Other open errors don't establish that.
+priv fn open_error(rc: i32) -> Error {
+    if rc == -2 || rc == -22 || rc == -20 || rc == -40 { return wrong() }
+    io()
+}
+
+priv fn directory(path: str, initial: bool) -> i32 needs { Os } fails { Error } {
+    if path.len() < 2 || path.byte(0) != '/' { fail wrong() }
+    let fd = Os.open(AT_CWD, "$path\u{0}", DIRECTORY, 0, NO_LINKS)
+    if initial && fd == -2 { fail missing() }
+    if fd < 0 { fail open_error(fd) }
+    fd
+}
+
+priv fn identity(fd: i32) -> (u64, u64) needs { Os } fails { Error } {
+    let dev: u64 = 0
+    let ino: u64 = 0
+    let mode: u32 = 0
+    let uid: u32 = 0
+    let links: u64 = 0
+    if Os.stat(fd, c"", 4096, mut dev, mut ino, mut mode, mut uid, mut links) != 0 { fail io() }
+    if uid != Os.uid() || mode != 0x41c0 || links == 0 { fail wrong() } // directory, 0700
+    (dev, ino)
+}
+
+// A contender could have blocked on a directory that was since renamed.
+priv fn same_root(fd: i32, path: str) needs { Os } fails { Error } {
+    let now = directory(path, false)?
+    defer { let _ = Os.close(now) }
+    let (dev, ino) = identity(fd)?
+    let (other_dev, other_ino) = identity(now)?
+    if dev != other_dev || ino != other_ino { fail wrong() }
+}
+
+priv fn lock(path: str) -> i32 needs { Os } fails { Error } {
+    let fd = directory(path, true)?
+    if Os.flock(fd, 2) != 0 { // blocking LOCK_EX, no lock file
+        let _ = Os.close(fd)
+        fail io()
+    }
+    try {
+        same_root(fd, path)?
+    } catch {
+        e => {
+            let _ = Os.close(fd)
+            fail e
+        }
+    }
+    fd
+}
+
+priv fn metadata(dir: i32, path: std.ffi.CStr, flags: i32) -> (u64, u64, u64) needs { Os } fails { Error } {
+    let dev: u64 = 0
+    let ino: u64 = 0
+    let mode: u32 = 0
+    let uid: u32 = 0
+    let links: u64 = 0
+    let rc = Os.stat(dir, path, flags, mut dev, mut ino, mut mode, mut uid, mut links)
+    if rc == -2 && flags == 256 { return (0, 0, 0) } // named entry absent
+    if rc != 0 { fail io() }
+    if uid != Os.uid() || mode != 0x8180 || ino == 0 { fail wrong() }
+    (dev, ino, links)
+}
+
+priv fn regular(dir: i32, path: std.ffi.CStr, flags: i32) -> (u64, u64) needs { Os } fails { Error } {
+    let (dev, ino, links) = metadata(dir, path, flags)?
+    if links != 1 { fail wrong() }
+    (dev, ino)
+}
+
+priv fn has_journal(dir: i32) -> bool needs { Os } fails { Error } {
+    // DELETE can unlink between name lookup and getattr. Recheck the name:
+    // only ENOENT proves absence, and a new entry must pass every check.
+    for _ in 0..4 {
+        let (_, ino, links) = metadata(dir, c"blood.sqlite3-journal", 256)?
+        if ino == 0 { return false }
+        if links == 1 { return true }
+        if links > 1 { fail wrong() }
+    }
+    fail io()
+}
+
+priv struct Members { present: bool, dev: u64, ino: u64 }
+
+priv fn membership(dir: i32) -> Members needs { Os } fails { Error } {
+    // A new open file description starts each enumeration at the beginning.
+    let fd = Os.open(dir, ".\u{0}", DIRECTORY, 0, NO_LINKS)
+    if fd < 0 { fail io() }
+    let stream = Os.stream(fd)
+    if stream is .None {
+        let _ = Os.close(fd)
+        fail io()
+    }
+    let d = stream ?? fail io()
+    defer { let _ = Os.end(d) }
+    let present = false
+    let dev: u64 = 0
+    let ino: u64 = 0
+    let journal = false
+    let sightings: i32 = 0
+    let rc: i32 = 0
+    loop {
+        let p = Os.next(d, mut rc) ?? break
+        let name = p.to_str() ?? fail wrong()
+        if name == "." || name == ".." { continue }
+        if name == "blood.sqlite3" && !present {
+            let (device, inode) = regular(dir, c"blood.sqlite3", 256)? // AT_SYMLINK_NOFOLLOW
+            dev = device
+            ino = inode
+            present = true
+        } else if name == "blood.sqlite3-journal" {
+            // Writers commit and start again without the directory lock. One
+            // stream can return both the unlinked entry and its successor.
+            // Check whichever file has that name now. Never trust a repeat.
+            sightings += 1
+            if sightings > 4 { fail io() }
+            if has_journal(dir)? { journal = true }
+        } else { fail wrong() }
+    }
+    if rc != 0 { fail io() }
+    if journal && !present { fail wrong() }
+    Members { present, dev, ino }
+}
+
+priv fn scan(dir: i32, app: stage.Stage) -> (Members, Vec<u8>) needs { Os, Sql } fails { Error } {
+    let files = membership(dir)?
+    if files.present {
+        // This read-only fd is closed before SQLite can take any POSIX lock.
+        let fd = Os.open(dir, "blood.sqlite3\u{0}", 0xa0000, 0, NO_LINKS)
+        if fd < 0 { fail open_error(fd) }
+        defer { let _ = Os.close(fd) }
+        let (dev, ino) = regular(fd, c"", 4096)? // AT_EMPTY_PATH
+        if dev != files.dev || ino != files.ino { fail wrong() }
+        let prefix = identify_existing(fd, dir, app)?
+        let (now_dev, now_ino) = regular(dir, c"blood.sqlite3", 256)?
+        if now_dev != dev || now_ino != ino { fail wrong() }
+        return (files, move prefix)
+    }
+    (files, [])
+}
+
+// A raw preflight close can drop another connection's process-owned locks.
+// Exclude even a nested operation on the same thread, before any root access.
+priv fn reserve() -> u64 needs { Os } fails { Error } {
+    let key = Os.claim()
+    if key == 0 { fail io() }
+    key
+}
+
+priv struct Scope {
+    priv dev: u64
+    priv ino: u64
+    priv files: Members
+    priv prefix: Vec<u8>
+    priv journal: bool
+}
+
+priv fn physical_scope(path: str, app: stage.Stage) -> Scope needs { Os, Sql } fails { Error } {
+    let dir = lock(path)?
+    defer { let _ = Os.close(dir) }
+    let (files, prefix) = scan(dir, app)?
+    same_root(dir, path)?
+    let (dev, ino) = identity(dir)?
+    let journal = has_journal(dir)?
+    if journal && !files.present { fail wrong() }
+    Scope { dev, ino, files, prefix: move prefix, journal }
+}
+
+priv fn check_members(dir: i32, dev: u64, ino: u64, expected: Members) needs { Os } fails { Error } {
+    let (now_dev, now_ino) = identity(dir)?
+    let files = membership(dir)?
+    if dev != now_dev || ino != now_ino || !files.present ||
+        files.dev != expected.dev || files.ino != expected.ino { fail wrong() }
+}
+
+priv fn same_scope(path: str, scope: Scope) needs { Os } fails { Error } {
+    let dir = directory(path, false)?
+    defer { let _ = Os.close(dir) }
+    check_members(dir, scope.dev, scope.ino, scope.files)?
+}
+
+// The directory lock is already released. With NOFOLLOW (0x01000000) SQLite
+// refuses a symlink in any path element, but returns CANTOPEN for that, a
+// missing name and a storage failure alike. Only a contradicted binding is
+// WRONG_STORE, so look up the names again before reporting the error.
+priv fn open_main(path: str, flags: i32, scope: Scope) -> Db needs { Os, Sql } fails { Error } {
+    try {
+        database("$path/blood.sqlite3", flags + 0x01000000)?
+    } catch {
+        e => {
+            same_scope(path, scope)?
+            fail e
+        }
+    }
+}
+
+priv fn checked_scope(key: u64, path: str, app: stage.Stage) -> Scope needs { Os, Sql } fails { Error } {
+    let scope = physical_scope(path, app)?
+    if scope.journal {
+        // The root flock and raw descriptor have both been released.
+        // Borrow only the read-only Unix VFS file. No SQL, BEGIN, pager
+        // read or recovery is permitted on this handle.
+        let db = open_main(path, 1, scope)? // SQLITE_OPEN_READONLY
+        defer { let _ = Sql.close(db) }
+        if Sql.readonly(db, c"main") != 1 { fail io() }
+        let proof = Store { key, db, path: path.clone(), dev: scope.dev, ino: scope.ino,
+            files: scope.files.clone(), prefix: scope.prefix.clone() }
+        enter(proof, false, true)?
+    }
+    move scope
+}
+
+/// Before letting a mapper run. Even a hot journal is left untouched here.
+pub fn preflight(path: str, app: stage.Stage) -> bool needs { Os, Sql } fails { Error } {
+    validate_stage(app)?
+    let key = reserve()?
+    defer { let _ = Os.drop(key) }
+    let scope = checked_scope(key, path, app)?
+    scope.files.present
+}
+
+pub struct Publication {
+    priv key: u64
+    priv dir: i32
+    priv file: i32
+    priv path: str
+    pub fresh: bool
+}
+
+priv fn private_file(dir: i32) -> i32 needs { Os } fails { Error } {
+    let fd = Os.open(dir, ".\u{0}", TEMPORARY, 384, NO_LINKS)
+    if fd < 0 { fail io() }
+    // O_TMPFILE applies the caller's umask. Repair only this unpublished
+    // inode, before writing or syncing it. Never change the process mask.
+    if Os.chmod(fd, 384) != 0 || (try anonymous(fd)).is_err() {
+        let _ = Os.close(fd)
+        fail io()
+    }
+    fd
+}
+
+priv fn stage_image(key: u64, dir: i32, app: stage.Stage, path: str) -> Publication needs { Os, Sql } fails { Error } {
+    // Names only. The caller proves an existing store after releasing dir.
+    if membership(dir)?.present { return Publication { key, dir: -1, file: -1, path: path.clone(), fresh: false } }
+    let bytes = empty_image(app)?
+    let size = bytes.len()
+    let fd = private_file(dir)?
+    let at: u64 = 0
+    while at < size {
+        let count = Os.write(fd, bytes[at..size])
+        if count == -4 { continue }
+        if count <= 0 { break }
+        at += count.to_u64()
+    }
+    if at != size || Os.fsync(fd) != 0 {
+        let _ = Os.close(fd)
+        fail io()
+    }
+    Publication { key, dir, file: fd, path: path.clone(), fresh: true }
+}
+
+priv fn anonymous(fd: i32) needs { Os } fails { Error } {
+    let (_, _, links) = metadata(fd, c"", 4096)?
+    if links != 0 { fail wrong() }
+}
+
+/// Only after successful mapping. No name is visible before publish. A
+/// fresh publication keeps the root lock until unlock. An existing store
+/// keeps only the process slot: its physical pages can belong to an
+/// interrupted transaction, so repeat the committed identity proof here.
+pub fn initialize(path: str, app: stage.Stage, intent: Intent) -> Publication needs { Os, Sql } fails { Error } {
+    check_scope(app, intent)?
+    let key = reserve()?
+    let dir: i32 = -1
+    try {
+        dir = lock(path)?
+        let p = stage_image(key, dir, app, path)?
+        if !p.fresh {
+            // Return the root lock before any SQLite open or lock wait.
+            let _ = Os.close(dir)
+            dir = -1
+            if !checked_scope(key, path, app)?.files.present { fail wrong() }
+        }
+        move p
+    } catch {
+        e => {
+            if dir >= 0 { let _ = Os.close(dir) }
+            let _ = Os.drop(key)
+            fail e
+        }
+    }
+}
+
+pub fn publish(p: Publication, app: stage.Stage) needs { Os, Sql } fails { Error } {
+    validate_stage(app)?
+    if Os.held() != p.key { fail io() }
+    if !p.fresh { return }
+    same_root(p.dir, p.path)?
+    let (files, _) = scan(p.dir, app)?
+    if files.present { fail wrong() }
+    // The caller may have supplied another valid stage since initialize.
+    // Check the actual synced image before giving it a name.
+    anonymous(p.file)?
+    let _ = identify(p.file, app)?
+    // linkat never replaces. AT_SYMLINK_FOLLOW only for our own anonymous fd.
+    if Os.link(AT_CWD, "/proc/self/fd/${p.file}\u{0}", p.dir, c"blood.sqlite3", 1024) != 0 ||
+        Os.fsync(p.dir) != 0 { fail io() }
+}
+
+pub fn unlock(p: Publication) needs { Os } {
+    if Os.held() != p.key { return }
+    if p.file >= 0 { let _ = Os.close(p.file) }
+    if p.dir >= 0 { let _ = Os.close(p.dir) }
+    let _ = Os.drop(p.key)
+}
+
+pub struct Store {
+    priv key: u64
+    priv db: Db
+    priv path: str
+    priv dev: u64
+    priv ino: u64
+    priv files: Members
+    priv prefix: Vec<u8>
+}
+
+priv fn owned(store: Store) needs { Sql } fails { Error } {
+    if Sql.held() != store.key { fail io() }
+}
+
+// No second database fd while SQLite holds POSIX locks: closing it could
+// release those locks. Recheck names and identities with fstatat only.
+priv fn check_directory(store: Store, dir: i32) needs { Os } fails { Error } {
+    check_members(dir, store.dev, store.ino, store.files)?
+}
+
+priv fn same_store(store: Store) needs { Os } fails { Error } {
+    let dir = directory(store.path, false)?
+    defer { let _ = Os.close(dir) }
+    check_directory(store, dir)?
+}
+
+// SQLite's Unix open can leave a named 0000 journal if the process dies
+// before its fchmod. Only the writer, immediately before mutation, publishes
+// an empty, already-private inode. SQLite owns the contents, sync and DELETE.
+// Never chmod, truncate or replace an existing name, even a zero-byte file.
+priv fn prepare_journal(store: Store) needs { Os, Sql } fails { Error } {
+    require_writer(store.db)?
+    let dir = directory(store.path, false)?
+    defer { let _ = Os.close(dir) }
+    check_directory(store, dir)?
+    if has_journal(dir)? { return }
+    let fd = private_file(dir)?
+    defer { let _ = Os.close(fd) }
+    if Os.link(AT_CWD, "/proc/self/fd/$fd\u{0}", dir, c"blood.sqlite3-journal", 1024) != 0 { fail io() }
+}
+
+// Repeat the read-only proof after mapping. An intervening transaction can
+// still leave a journal after this point: configure and each entry recheck.
+priv fn connect(key: u64, path: str, app: stage.Stage) -> Store needs { Os, Sql } fails { Error } {
+    let scope = checked_scope(key, path, app)?
+    if !scope.files.present { fail missing() }
+    let db = open_main(path, WRITE, scope)?
+    Store { key, db, path: path.clone(), dev: scope.dev, ino: scope.ino,
+        files: scope.files.clone(), prefix: scope.prefix.clone() }
+}
+
+/// No CREATE flag on any filesystem SQLite connection. A writer can leave
+/// a hot journal after this open but before any later reader snapshot.
+pub fn open(path: str, app: stage.Stage, writable: bool) -> Store needs { Os, Sql } fails { Error } {
+    validate_stage(app)?
+    let key = reserve()?
+    let store = try {
+        connect(key, path, app)?
+    } catch {
+        e => {
+            let _ = Os.drop(key)
+            fail e
+        }
+    }
+    try {
+        configure(store, app, writable)?
+        move store
+    } catch {
+        e => {
+            close(store)
+            fail e
+        }
+    }
+}
+
+pub fn close(store: Store) needs { Sql } {
+    // SQLite rolls an uncommitted transaction back on close.
+    if Sql.held() == store.key && Sql.close(store.db) == 0 { let _ = Sql.drop(store.key) }
+}

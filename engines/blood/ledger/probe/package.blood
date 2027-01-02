@@ -1,0 +1,13 @@
+Package {
+    name: "admission"
+    entry: "admission.main"
+    deps: [
+        Dep { name: "codec" },
+        Dep { name: "stage", allow_ffi: true },
+        Dep { name: "ledger", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["wf_probe_wait", "wf_probe_writes", "wf_probe_thread"]
+        linux: Link { c_sources: ["gate.c", "thread.c"] }
+    }
+}

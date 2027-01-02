@@ -1,0 +1,300 @@
+namespace ledger
+
+/// Internal snapshot. Do not serialize this: it includes private authority.
+pub struct View {
+    pub owner: Owner
+    pub head: Head
+    pub admission_epoch: i64
+    pub admission_digest: str
+    pub workflow: str
+    pub step: str
+    pub ordinal: i64
+    pub status: str
+    pub run_status: str
+    pub invocation_status: str
+    pub disposition: str
+    priv seal: str
+    priv handoff: str
+}
+
+pub struct Decision { pub replayed: bool, pub view: View }
+
+// Only after verify_all, in the very same snapshot. Fetch the current
+// projection, not the ADMITTED event's original view of the cursor.
+priv fn lookup(db: Db, name: str, owner: Owner) -> View needs { Sql } fails { Error } {
+    let s = query(db, "SELECT r.run,r.workflow,r.epoch,r.session,r.event_seal,c.head,c.continuation,c.step,c.ordinal,c.status,c.run_status,c.invocation_status,c.disposition,i.invocation FROM receipts r JOIN cursors c ON c.run=r.run JOIN invocations i ON i.run=c.run AND i.continuation=c.continuation WHERE r.name=?1",
+        [t(name)])?
+    defer { let _ = Sql.finish(s) }
+    if !row(s)? { fail missing() }
+    let head = Head { run_id: text(s, 0)?, sequence: integer(s, 5)?, continuation_id: text(s, 6)?, invocation_id: text(s, 13)? }
+    let view = View {
+        owner: owner.clone(), head: move head, admission_epoch: integer(s, 2)?,
+        admission_digest: codec.sha256_hex(text(s, 3)?), workflow: text(s, 1)?,
+        step: text(s, 7)?, ordinal: integer(s, 8)?, status: text(s, 9)?,
+        run_status: text(s, 10)?, invocation_status: text(s, 11)?,
+        disposition: text(s, 12)?, seal: text(s, 4)?, handoff: ""
+    }
+    if row(s)? { fail corrupt() }
+    move view
+}
+
+priv fn rollback(db: Db) needs { Sql } {
+    if Sql.autocommit(db) == 0 { let _ = try exec(db, "ROLLBACK") }
+}
+
+pub fn observe(store: Store, app: stage.Stage) -> Owner needs { Os, Sql } fails { Error } {
+    begin_read(store, app)?
+    let db = store.db
+    defer { rollback(db) }
+    verify_all(db, app)?
+}
+
+pub fn inspect(store: Store, app: stage.Stage, name: str) -> View needs { Os, Sql } fails { Error } {
+    begin_read(store, app)?
+    let db = store.db
+    defer { rollback(db) }
+    let owner = verify_all(db, app)?
+    lookup(db, name, owner)?
+}
+
+/// A candidate for later preparation, never permission to run. A claim
+/// must compare the original token and head again under the writer lock.
+pub struct Ready {
+    pub head: Head
+    pub plan_id: str
+    pub step_id: str
+    pub activity_id: str
+    pub selected_json: str
+}
+
+pub fn ready(store: Store, app: stage.Stage, token: Owner) -> Ready needs { Os, Sql } fails { Error } {
+    begin_read(store, app)?
+    let db = store.db
+    defer { rollback(db) }
+    let owner = verify_all(db, app)?
+    if owner.state != "ACTIVE" || !same_owner(owner, token) { fail stale() }
+    let s = query(db, "SELECT w.run,w.head,w.continuation,w.target,c.plan,c.step,i.activity,i.input FROM work AS w INDEXED BY eligible JOIN cursors c ON c.run=w.run AND c.head=w.head AND c.continuation=w.continuation JOIN invocations i ON i.run=w.run AND i.invocation=w.target WHERE w.app=?1 AND w.revision=?2 AND w.kind='ACTIVITY' AND w.due IS NULL ORDER BY w.run LIMIT 1",
+        [t(app.app_id), t(app.revision_id)])?
+    defer { let _ = Sql.finish(s) }
+    if !row(s)? { fail missing() }
+    let head = Head { run_id: text(s, 0)?, sequence: integer(s, 1)?, continuation_id: text(s, 2)?, invocation_id: text(s, 3)? }
+    Ready { head: move head, plan_id: text(s, 4)?, step_id: text(s, 5)?, activity_id: text(s, 6)?, selected_json: text(s, 7)? }
+}
+
+priv fn decide(store: Store, app: stage.Stage, item: Intent, prior: Owner) -> Decision needs { Sql, Os, std.sys.Clock } fails { Error } {
+    let db = store.db
+    let owner = verify_all(db, app)?
+    if scalar(db, "SELECT count(*) FROM receipts WHERE name=?1", [t(item.name)])? != 0 {
+        // Receipt resolution precedes stale-owner classification. No time,
+        // session, worker state or delivery metadata participates.
+        if scalar(db, "SELECT count(*) FROM receipts WHERE name=?1 AND run=?2 AND request=?3",
+            [t(item.name), t(item.run_id), t(canonical(item.request.binding)?)])? != 1 {
+            fail Error { code: "CONFLICT" }
+        }
+        return Decision { replayed: true, view: lookup(db, item.name, owner)? }
+    }
+    if !same_owner(owner, prior) { fail stale() }
+    if owner.state == "DRAINING" { fail Error { code: "OWNER_ACTIVE" } }
+    let offline = prior.state != "ACTIVE"
+    let observed = std.sys.Clock.wall().ns / 1000000
+    if observed < 0 || observed > MAX_SAFE { fail io() }
+    let id = fresh_id()?
+    let token = if offline { install(store, prior, "OFFLINE", false)? } else {
+        prepare_journal(store)?
+        prior.clone()
+    }
+    let head = append(db, app, item, token, observed, id)?
+    if offline { let _ = relinquish(store, app, token, head)? }
+    let actual = verify_all(db, app)?
+    let view = lookup(db, item.name, actual)?
+    if view.admission_epoch != token.epoch || view.admission_digest != codec.sha256_hex(token.session) {
+        fail corrupt()
+    }
+    Decision { replayed: false, view: move view }
+}
+
+// An inner savepoint binds this particular pending writer, including an
+// exact replay with an old durable seal. Its name is a fixed ASCII prefix
+// plus hex only. Every original field is NUL-free (JSON escapes controls).
+// Include all exported fields so an edited reply cannot pass the handoff.
+priv fn savepoint(item: Intent, d: Decision) -> str fails { Error } {
+    let v = d.view.clone()
+    if !valid_id(v.handoff) { fail io() }
+    let request = canonical(item.request.binding)?
+    let key = "${item.app_id}\u{0}${item.revision_id}\u{0}${item.name}\u{0}${item.run_id}\u{0}$request"
+    let owner = "${v.owner.state}\u{0}${v.owner.epoch}\u{0}${v.owner.session}"
+    let head = "${v.head.run_id}\u{0}${v.head.sequence}\u{0}${v.head.continuation_id}\u{0}${v.head.invocation_id}"
+    let admission = "${v.admission_epoch}\u{0}${v.admission_digest}\u{0}${v.workflow}\u{0}${v.step}\u{0}${v.ordinal}"
+    let status = "${v.status}\u{0}${v.run_status}\u{0}${v.invocation_status}\u{0}${v.disposition}"
+    let proof = "${v.handoff}\u{0}${v.seal}\u{0}${d.replayed}\u{0}$key\u{0}$owner\u{0}$head\u{0}$admission\u{0}$status"
+    "pending_${codec.sha256_hex(proof)}"
+}
+
+/// Pending until commit. On any error discard the whole proposed prefix.
+pub fn begin_admission(store: Store, app: stage.Stage, item: Intent, prior: Owner) -> Decision needs { Sql, Os, std.sys.Clock } fails { Error } {
+    check_scope(app, item)?
+    begin_write(store)?
+    try {
+        let pending = decide(store, app, item, prior)?
+        pending.view.handoff = fresh_id()?
+        let name = savepoint(item, pending)?
+        exec(store.db, "SAVEPOINT $name")?
+        move pending
+    } catch {
+        e => {
+            rollback(store.db)
+            fail e
+        }
+    }
+}
+
+pub fn flush(store: Store) needs { Sql } fails { Error } {
+    owned(store)?
+    require_writer(store.db)?
+    if Sql.flush(store.db) != 0 { fail io() }
+}
+
+pub fn abort(store: Store) needs { Sql } fails { Error } {
+    owned(store)?
+    exec(store.db, "ROLLBACK")?
+    if Sql.autocommit(store.db) != 1 { fail io() }
+}
+
+// All callers have a deferred rollback. A BUSY writer is still in its
+// transaction; an automatic rollback may already be back in autocommit.
+// Neither may take credit for a later writer reaching the same state.
+priv fn needs_readback(db: Db) -> bool needs { Sql } fails { Error } {
+    require_writer(db)?
+    let s = query(db, "COMMIT", [])?
+    let rolled_back: i32 = 0
+    let step = Sql.commit_step(s, mut rolled_back)
+    let ended = Sql.autocommit(db) == 1 && Sql.state(db, c"main") == 0
+    let finished = Sql.finish(s)
+    let rc = if step == 101 { finished } else { step }
+    if !ended || rolled_back != 0 { fail sql_failed(db, rc) }
+    if step == 101 && finished == 0 { return false }
+    // A lost I/O result with neither a pending writer nor an observed
+    // rollback requires durable verification. Never retry the mutation.
+    if rc % 256 != 10 { fail sql_failed(db, rc) }
+    true
+}
+
+/// Resolve an ambiguous COMMIT only through the exact immutable decision.
+pub fn commit(store: Store, app: stage.Stage, item: Intent, decision: Decision) needs { Os, Sql } fails { Error } {
+    owned(store)?
+    // On this live handle, a rejected handoff aborts the pending writer.
+    // RELEASE of an inner savepoint does not commit the outer transaction.
+    defer { rollback(store.db) }
+    check_scope(app, item)?
+    require_writer(store.db)?
+    same_store(store)?
+    binding(store.db, app)?
+    let name = savepoint(item, decision)?
+    exec(store.db, "RELEASE $name")?
+    if needs_readback(store.db)? {
+        let check = try {
+            inspect(store, app, item.name)?
+        } catch {
+            e => {
+                if e.code == "NOT_FOUND" { fail io() }
+                fail e
+            }
+        }
+        if check.seal != decision.view.seal { fail io() }
+    }
+}
+
+/// Dispatch-disabled acquisition from an exact observed predecessor.
+/// Only an explicit matching epoch permits replacement. verify_all accepts
+/// solely the READY prefix: no attempt or interrupted work can be taken over.
+pub fn acquire(store: Store, app: stage.Stage, prior: Owner, replace_epoch: Option<i64>) -> Owner needs { Sql, Os } fails { Error } {
+    validate_stage(app)?
+    let db = store.db
+    begin_write(store)?
+    defer { rollback(db) }
+    let owner = verify_all(db, app)?
+    let held = owner.state == "ACTIVE" || owner.state == "DRAINING"
+    // An ordinary worker presented no expected epoch. A winner since its
+    // observation is still a held owner. Only classify staleness after that
+    // refusal; every installation still requires the complete predecessor.
+    if replace_epoch is .Some(expected) {
+        if !held || expected != owner.epoch { fail stale() }
+    } else if held { fail Error { code: "OWNER_ACTIVE" } }
+    if !same_owner(prior, owner) { fail stale() }
+    // Publication alone has no head against which a worker could release.
+    // Only the first offline admission can consume ABSENT and install epoch 1.
+    if owner.state == "ABSENT" { fail missing() }
+    let token = install(store, prior, "WORKER", held)?
+    if !same_owner(verify_all(db, app)?, token) { fail corrupt() }
+    same_store(store)?
+    if needs_readback(db)? {
+        // The freshly minted session identifies this installation. A drain
+        // may already have closed admission; return that actual state. Do
+        // not give the worker a token once released or superseded.
+        let actual = observe(store, app)?
+        if actual.epoch < token.epoch { fail io() }
+        if actual.epoch != token.epoch || actual.session != token.session { fail stale() }
+        move actual
+    } else { move token }
+}
+
+priv enum Transition { Drain(str), Release(str) }
+
+// The slot alone cannot say who drained, who released, or whether a
+// replacement ever passed through IDLE. Read the write-once IDs and
+// validate all later predecessors in the same recovery-capable snapshot.
+priv fn commit_change(store: Store, app: stage.Stage, token: Owner, transition: Transition) needs { Os, Sql } fails { Error } {
+    same_store(store)?
+    let db = store.db
+    if !needs_readback(db)? { return }
+    begin_read(store, app)?
+    defer { rollback(db) }
+    let owner = verify_all(db, app)?
+    let s = query(db, "SELECT drain_id,release_id FROM acquisitions WHERE epoch=?1 AND session=?2 AND origin='WORKER'",
+        [n(token.epoch), t(token.session)])?
+    defer { let _ = Sql.finish(s) }
+    if !row(s)? { fail stale() }
+    let drain = optional_id(s, 0)?
+    let release = optional_id(s, 1)?
+    if owner.epoch > token.epoch && release == "" { fail stale() }
+    let proved = match transition {
+        .Drain(id) => drain == id
+        .Release(id) => release == id
+    }
+    if !proved { fail io() }
+}
+
+/// Preserve the active session while closing admission. No in-flight work
+/// exists in this prefix; the supervisor will own the eventual release.
+pub fn draining(store: Store, app: stage.Stage, token: Owner, head: Head) needs { Os, Sql } fails { Error } {
+    validate_stage(app)?
+    let db = store.db
+    begin_write(store)?
+    defer { rollback(db) }
+    let _ = verify_all(db, app)?
+    if token.state != "ACTIVE" { fail stale() }
+    ready_fence(db, app, token, head)?
+    let id = fresh_id()?
+    prepare_journal(store)?
+    change(db, "UPDATE authority SET state='DRAINING' WHERE slot=1 AND state='ACTIVE' AND epoch=?1 AND session=?2",
+        [n(token.epoch), t(token.session)])?
+    change(db, "UPDATE acquisitions SET drain_id=?3 WHERE epoch=?1 AND session=?2 AND drain_id IS NULL AND release_id IS NULL",
+        [n(token.epoch), t(token.session), t(id)])?
+    let wanted = Owner { state: "DRAINING", epoch: token.epoch, session: token.session.clone() }
+    if !same_owner(verify_all(db, app)?, wanted) { fail corrupt() }
+    commit_change(store, app, token, .Drain(move id))?
+}
+
+/// Conditional release while work is still READY. Shares the real offline
+/// release fence; no takeover, attempt transition or dispatch is implied.
+pub fn release(store: Store, app: stage.Stage, token: Owner, head: Head) needs { Os, Sql } fails { Error } {
+    validate_stage(app)?
+    let db = store.db
+    begin_write(store)?
+    defer { rollback(db) }
+    let _ = verify_all(db, app)?
+    let id = relinquish(store, app, token, head)?
+    let released = Owner { state: "IDLE", epoch: token.epoch, session: "" }
+    if !same_owner(verify_all(db, app)?, released) { fail corrupt() }
+    commit_change(store, app, token, .Release(move id))?
+}
