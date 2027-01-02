@@ -77,7 +77,7 @@ pub struct Attempt {
     priv eof: bool
     priv sequence: u64
     priv log_bytes: u64
-    // `.Broken` here is a fault in what the host sent.
+    // `.Broken` here is a fault in what the host sent, or in reading it.
     priv stopped: Option<Interruption>
     // Whether the activity broke the protocol.
     priv misused: bool
@@ -147,11 +147,11 @@ pub fn Attempt.wait(mut a: Attempt, ms: u64) -> Option<Interruption> needs { std
     let until = (std.sys.Clock.now() / 1000000).saturating_add(ms)
     let timeout: u64 = 0
     loop {
-        let (read, _) = a.pump(false, timeout.to_i32())
+        let (again, _) = a.pump(false, timeout.to_i32())
         a.read_control()
         if a.stopped is .Some(.Broken) { return a.stopped }
         // Take everything the host has already sent before answering or looking at the clock.
-        if read > 0 {
+        if again {
             timeout = 0
             continue
         }
@@ -298,36 +298,61 @@ priv fn take(fd: i32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
     own
 }
 
-// Waits for host bytes and, if `writing`, for room in stdout. Reads at most once. Returns how many
-// bytes it read and whether there is room.
-priv fn Attempt.pump(mut a: Attempt, writing: bool, timeout: i32) -> (u64, bool) needs { std.os.Libc } {
-    // One whole frame is all the host may send now. Leave anything far beyond it in the pipe.
-    let reading = !a.eof && a.inbox.len() <= PREFIX + MAX_BODY
-    let fds = std.os.poll_batch(if reading { a.input } else { -1 }, std.os.POLLIN)
+// Waits for host bytes and, if `writing`, for room in stdout. Reads at most once. Returns whether
+// more could be waiting, because it read something or was interrupted, and whether there is room.
+priv fn Attempt.pump(mut a: Attempt, writing: bool, timeout: i32) -> (bool, bool) needs { std.os.Libc } {
+    let fds = std.os.poll_batch(if a.eof { -1 } else { a.input }, std.os.POLLIN)
     fds.items[1] = std.os.PollFd {
         fd: if writing { a.output } else { -1 }, events: std.os.POLLOUT, revents: 0
     }
-    let read: u64 = 0
+    let again = false
     let room = false
     try {
         let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(2), timeout)?
         room = fds.items[1].revents != 0
-        if fds.items[0].revents != 0 {
-            let space = a.chunk.slice_mut(0, CHUNK)
-            read = std.os.Libc.read(a.input, mut space)?.to_u64()
-            a.inbox.push_bytes(a.chunk.view_range(0, read))
-            a.eof = read == 0
-        }
+        if fds.items[0].revents != 0 { again = a.read_input() }
     } catch {
-        std.os.Errno { code } => retry(code)
+        std.os.Errno { code } => {
+            retry(code)
+            again = true
+        }
     }
-    (read, room)
+    (again, room)
+}
+
+// Reads stdin once. Returns whether more could be waiting.
+priv fn Attempt.read_input(mut a: Attempt) -> bool needs { std.os.Libc } {
+    try {
+        let space = a.chunk.slice_mut(0, CHUNK)
+        let read = std.os.Libc.read(a.input, mut space)?.to_u64()
+        // One whole frame is all the host may send now. Drop anything far beyond it, but keep
+        // reading: the host may not take our frame until it has written all of its own. What the
+        // inbox has by then is already too long to be valid.
+        if a.inbox.len() <= PREFIX + MAX_BODY { a.inbox.push_bytes(a.chunk.view_range(0, read)) }
+        a.eof = read == 0
+        read > 0
+    } catch {
+        std.os.Errno { code } => {
+            if interrupted_call(code) {
+                true
+            } else {
+                // A cancel may be lost, so no result can be trusted. Stdout still works.
+                a.stopped = .Some(.Broken)
+                a.eof = true
+                false
+            }
+        }
+    }
+}
+
+priv fn interrupted_call(code: i32) -> bool {
+    code == std.os.EINTR || code == std.os.EAGAIN
 }
 
 // Returns if the caller should make the failed call again. There is no one left to report a broken
-// pipe to, so that ends the process.
+// stdout to, so that ends the process.
 priv fn retry(code: i32) needs { std.os.Libc } {
-    if code != std.os.EINTR && code != std.os.EAGAIN { std.os.exit(1) }
+    if !interrupted_call(code) { std.os.exit(1) }
 }
 
 // Where the frame at the front of the inbox ends, once all of it has arrived. A bad length fails
