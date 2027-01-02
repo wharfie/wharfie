@@ -52,7 +52,9 @@ handlers, remember:
 
 Build an `Application` from `wharfie_app::portable` in a separate program and
 print its `descriptor()`. That is the part of the descriptor that doesn't
-depend on an engine, a target or the built files. `declare m1` shows one.
+depend on an engine, a target or the built files. To see one, run
+`echo '{}' | declare m1`. The program reads contract fields to replace from
+stdin, and `{}` replaces none.
 
 `declare local` adds signals, activity timeouts and more capabilities. These
 are test data for the SDK. No profile accepts them yet.
