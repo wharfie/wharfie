@@ -21,6 +21,15 @@ For transcript cleanup, see `resident/src/native/prune.rs` and its tests.
 A busy copy must block pruning even for a replaced attempt. Verify the
 retry after unlocking with a duplicate descriptor still open.
 
+The draft portable handler is `App::portable()` in `src/`, with declarations
+in `src/portable.rs`. Nothing else may select it: keep every other caller's
+bytes, statuses and limits the same. Its [locked example](../../sdk/rust/examples/portable/README.md)
+is a separate Cargo workspace. The [SDK kit](../../conformance/v1/sdk/README.md)
+judges it in `.github/workflows/portable-sdk-rust.yml`. Never adjust the kit
+or its expectations to fit the SDK. `tests/portable.test.mjs` covers the mapper
+replies that the example can't produce. `tests/controls.py` breaks each guard on
+the portable pipes in turn, and the unit tests in `src/` must notice.
+
 Keep native fixture default features independent of SDK all-feature tests.
 Use `--workspace --exclude resident-apps` for SDK-wide runs. For changes to
 the recurring fixture or public crates, run `python3 -B tests/git_consumers_test.py`,

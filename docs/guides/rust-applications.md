@@ -32,6 +32,9 @@ Both hosts are supported. They use `wharfie-app`, the same workflow steps and
 durable work: each host has its own store and recovery commands. Use separate
 data roots. You can't resume a run on the other host.
 
+A third way is a draft: the [portable handler](../../sdk/rust/examples/portable/README.md)
+lets a separate engine run your program. No release can package one yet.
+
 ## Write the program
 
 Create a Cargo binary project. In `Cargo.toml`, pin both Wharfie crates to

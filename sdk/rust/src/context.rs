@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::fmt;
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -405,6 +405,7 @@ pub struct Context {
     controls: RefCell<wire::Controls>,
     output: File,
     effects_available: bool,
+    portable: bool,
     stop: Cell<Option<Interruption>>,
     sequence: Cell<u64>,
     log_count: Cell<u64>,
@@ -422,6 +423,7 @@ impl Context {
         controls: wire::Controls,
         output: File,
         effects_available: bool,
+        portable: bool,
     ) -> Self {
         Self {
             invocation,
@@ -429,6 +431,7 @@ impl Context {
             controls: RefCell::new(controls),
             output,
             effects_available,
+            portable,
             stop: Cell::new(None),
             sequence: Cell::new(1),
             log_count: Cell::new(0),
@@ -511,8 +514,31 @@ impl Context {
         component(&self.invocation.attempt_id, self.sequence.get(), body)
     }
 
+    /// The outcome's whole frame.
     fn encode_outcome(&self, outcome: Outcome) -> Option<Vec<u8>> {
-        self.encode(outcome.body()?)
+        if self.portable && !outcome.within_depth(protocol::MAX_PORTABLE_DEPTH) {
+            return None;
+        }
+        let payload = self.encode(outcome.body()?)?;
+        Some(wire::frame(&payload))
+    }
+
+    /// Wait until a portable host has room for the start of a frame. Look for
+    /// an interruption afterwards: until then no byte of the frame is sent, and
+    /// the host can cancel or the deadline can pass.
+    fn wait_for_room(&self) -> io::Result<()> {
+        if self.portable {
+            self.controls.borrow_mut().wait_writable(&self.output)?;
+        }
+        Ok(())
+    }
+
+    fn send(&self, frame: &[u8]) -> io::Result<()> {
+        if self.portable {
+            self.controls.borrow_mut().exchange(&self.output, frame)
+        } else {
+            (&self.output).write_all(frame)
+        }
     }
 
     /// Whether the SDK can send `result` as this attempt's `completed` outcome.
@@ -563,22 +589,38 @@ impl Context {
             .is_some()
     }
 
+    /// [`Self::checkpoint`], except that a portable handler can still log its
+    /// cleanup after a cancellation. Look only once: a second look could find a
+    /// cancellation that the first one missed, and refuse the log for it.
+    fn check_log(&self) -> Result<(), ActivityError> {
+        match self.interruption() {
+            None => Ok(()),
+            Some(Interruption::Cancelled) if self.portable => Ok(()),
+            Some(_) => Err(ActivityError::new("interrupted", "Attempt interrupted.")),
+        }
+    }
+
     /// Record an ordered log entry. `fields` must serialize to a JSON object;
     /// pass `()` for none.
     ///
     /// This fails after an interruption, if the entry isn't valid JSON of at
     /// most 1 MiB, or once the attempt has logged 256 entries or 8 MiB.
     /// A rejected entry isn't sent, so a handler may ignore the error.
+    /// A [portable](crate::App::portable) handler can still log its cleanup
+    /// after a cancellation.
     pub fn log(
         &self,
         level: LogLevel,
         message: &str,
         fields: impl Serialize,
     ) -> Result<(), ActivityError> {
-        self.checkpoint()?;
+        self.check_log()?;
         let fields = match json::to_value(fields) {
             Some(Value::Null) => Some(json!({})),
-            fields => fields.filter(Value::is_object),
+            fields => fields.filter(|fields| {
+                fields.is_object()
+                    && (!self.portable || json::within_depth(fields, protocol::MAX_PORTABLE_DEPTH))
+            }),
         };
         let bytes = fields
             .and_then(|fields| {
@@ -591,11 +633,17 @@ impl Context {
         if self.log_count.get() >= MAX_LOGS || total > MAX_NONTERMINAL_BYTES {
             return Err(ActivityError::new("log-limit", "Too many activity logs."));
         }
-        wire::send(&self.output, &bytes).map_err(|_| {
+        let frame = wire::frame(&bytes);
+        let undelivered = |_: io::Error| {
             self.broken_output.set(true);
             self.stop.set(Some(Interruption::ProtocolFailed));
             ActivityError::new("log-undelivered", "Activity log delivery failed.")
-        })?;
+        };
+        if self.portable {
+            self.wait_for_room().map_err(undelivered)?;
+            self.check_log()?;
+        }
+        self.send(&frame).map_err(undelivered)?;
         self.transcript_bytes.set(total);
         self.log_count.set(self.log_count.get() + 1);
         self.sequence.set(self.sequence.get() + 1);
@@ -610,8 +658,11 @@ impl Context {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         let candidate = self.encode_outcome(outcome);
-        // Encoding a large result takes time, so look only afterwards.
-        let bytes = match self.interruption() {
+        // Encoding a large result and waiting for the host both take time, so
+        // look only afterwards. Only a fault in what the host sent comes before
+        // a passed deadline. The activity's own fault doesn't.
+        self.wait_for_room()?;
+        let frame = match self.interruption() {
             Some(Interruption::Cancelled) => self.encode_outcome(Outcome::Cancelled),
             Some(Interruption::ProtocolFailed) => None,
             _ if self.controls.borrow().partial() => None,
@@ -620,27 +671,27 @@ impl Context {
         }
         .or_else(|| self.encode_outcome(Outcome::ProtocolFailed))
         .ok_or(io::ErrorKind::InvalidData)?;
-        wire::send(&self.output, &bytes)
+        self.send(&frame)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::fs;
     use std::io::Read;
     use std::os::fd::OwnedFd;
-    use std::thread;
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc;
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
+
+    use rustix::io::ioctl_fionread;
 
     use super::*;
 
-    /// Run a handler in an attempt without a host, and return its raw frames.
-    fn attempt(handler: impl FnOnce(&Context) -> Outcome) -> Vec<Vec<u8>> {
-        let (mut reader, writer) = io::pipe().unwrap();
-        let sent = thread::spawn(move || {
-            let mut bytes = Vec::new();
-            reader.read_to_end(&mut bytes).map(|_| bytes)
-        });
-        let invocation = Invocation {
+    fn invocation(deadline_unix_ms: Option<u64>) -> Invocation {
+        Invocation {
             revision_id: "revision".into(),
             activity_id: "activity".into(),
             run_id: "run".into(),
@@ -648,16 +699,11 @@ mod tests {
             // The envelope can need escapes too.
             attempt_id: "\"é\n".into(),
             fencing_token: "fence".into(),
-            deadline_unix_ms: None,
-        };
-        let output = File::from(OwnedFd::from(writer));
-        let controls = wire::Controls::silent();
-        let ctx = Context::new(invocation, Map::new(), controls, output, false);
-        let outcome = handler(&ctx);
-        ctx.finish(outcome).unwrap();
+            deadline_unix_ms,
+        }
+    }
 
-        let bytes = sent.join().unwrap().unwrap();
-        let mut rest = bytes.as_slice();
+    fn split_frames(mut rest: &[u8]) -> Vec<Vec<u8>> {
         let mut frames = Vec::new();
         while let Some((length, tail)) = rest.split_first_chunk() {
             let (frame, tail) = tail.split_at(u32::from_be_bytes(*length) as usize);
@@ -665,6 +711,319 @@ mod tests {
             rest = tail;
         }
         frames
+    }
+
+    /// Run a handler in an attempt without a host, and return its raw frames.
+    fn attempt(handler: impl FnOnce(&Context) -> Outcome) -> Vec<Vec<u8>> {
+        attempt_as(false, handler)
+    }
+
+    fn attempt_as(portable: bool, handler: impl FnOnce(&Context) -> Outcome) -> Vec<Vec<u8>> {
+        let (mut reader, writer) = io::pipe().unwrap();
+        let sent = thread::spawn(move || {
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        let output = File::from(OwnedFd::from(writer));
+        let controls = wire::Controls::silent();
+        let id = invocation(None);
+        let ctx = Context::new(id, Map::new(), controls, output, false, portable);
+        let outcome = handler(&ctx);
+        ctx.finish(outcome).unwrap();
+        split_frames(&sent.join().unwrap().unwrap())
+    }
+
+    /// For example "1 log, 2 cancelled".
+    fn order(frames: &[Vec<u8>]) -> String {
+        let one = |frame: &Vec<u8>| {
+            let frame = json::decode(frame).unwrap();
+            format!("{} {}", frame["sequence"], frame["type"].as_str().unwrap())
+        };
+        frames.iter().map(one).collect::<Vec<_>>().join(", ")
+    }
+
+    /// The host's frame that cancels the attempt.
+    fn cancel(message: &str) -> Vec<u8> {
+        let cancel = json!({
+            "protocol": "wharfie.activity",
+            "protocolVersion": 1,
+            "type": "cancel",
+            "attemptId": invocation(None).attempt_id,
+            "reason": {"code": "stop", "name": "Stop", "message": message, "details": {}},
+        });
+        wire::frame(cancel.to_string().as_bytes())
+    }
+
+    fn unix_ms() -> u64 {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        now.as_millis() as u64
+    }
+
+    /// The attempt must be ready for its deadline before that passes.
+    fn sleep_past(deadline: u64) {
+        let left = deadline.checked_sub(unix_ms());
+        let left = left.expect("the deadline passed too soon");
+        thread::sleep(Duration::from_millis(left + 10));
+    }
+
+    fn finish(ctx: Context) {
+        let outcome = Outcome::completed("finished").unwrap();
+        ctx.finish(outcome).unwrap();
+    }
+
+    const PATIENCE: Duration = Duration::from_secs(10);
+
+    /// A portable attempt that waits for room in stdout.
+    struct Blocked {
+        stdout: File,
+        /// How much of what is in stdout isn't from the attempt.
+        filled: usize,
+        stat: PathBuf,
+        handler: JoinHandle<()>,
+    }
+
+    impl Blocked {
+        /// Run `handler` until it waits. With `full`, stdout has no room at all.
+        fn new(
+            input: File,
+            full: bool,
+            deadline: Option<u64>,
+            handler: impl FnOnce(Context) + Send + 'static,
+        ) -> Self {
+            let (stdout, output) = wire::pipe();
+            let filled = if full { wire::fill(&output) } else { 0 };
+            let (started, stat) = mpsc::channel();
+            let handler = thread::spawn(move || {
+                let task = fs::read_link("/proc/thread-self").unwrap_or_default();
+                let stat = Path::new("/proc").join(task).join("stat");
+                started.send(stat).unwrap();
+                let id = invocation(deadline);
+                let controls = wire::Controls::portable(input);
+                let ctx = Context::new(id, Map::new(), controls, output, false, true);
+                handler(ctx);
+            });
+            let stat = stat.recv().unwrap();
+            let blocked = Self {
+                stdout,
+                filled,
+                stat,
+                handler,
+            };
+            blocked.wait();
+            blocked
+        }
+
+        /// Wait until the handler sleeps. Only a full stdout makes it do that.
+        /// Look more than once, because a busy loop can sleep for a moment.
+        fn wait(&self) {
+            if !cfg!(target_os = "linux") {
+                thread::sleep(Duration::from_millis(200));
+                return;
+            }
+            let limit = Instant::now() + PATIENCE;
+            let mut asleep = 0;
+            while asleep < 10 {
+                assert!(Instant::now() < limit, "the handler never waited");
+                let stat = fs::read_to_string(&self.stat).expect("the handler ended");
+                let (_, state) = stat.rsplit_once(") ").unwrap();
+                let sleeps = state.starts_with('S');
+                asleep = if sleeps { asleep + 1 } else { 0 };
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        /// How much the attempt has sent.
+        fn sent(&self) -> usize {
+            ioctl_fionread(&self.stdout).unwrap() as usize - self.filled
+        }
+
+        /// Write more than stdin may hold, so the handler has to take it in.
+        fn receive(&self, host: File, bytes: Vec<u8>) -> File {
+            let (written, done) = mpsc::channel();
+            thread::spawn(move || {
+                (&host).write_all(&bytes).unwrap();
+                written.send(host)
+            });
+            let host = done.recv_timeout(PATIENCE).expect("both sides wait");
+            self.wait();
+            host
+        }
+
+        /// Read every frame that the attempt sends.
+        fn drain(mut self) -> Vec<Vec<u8>> {
+            let mut bytes = Vec::new();
+            self.stdout.read_to_end(&mut bytes).unwrap();
+            self.handler.join().unwrap();
+            split_frames(&bytes[self.filled..])
+        }
+    }
+
+    /// Interrupt an attempt while its first frame waits with nothing sent. That
+    /// frame is a log or else the terminal.
+    fn interrupt_a_waiting_frame(log: bool) {
+        let whole = cancel("");
+        let whole = whole.as_slice();
+        let part = &whole[..whole.len() - 1];
+        let invalid = wire::frame(b"{}");
+        let invalid = invalid.as_slice();
+        let nothing: &[u8] = &[];
+        thread::scope(|scope| {
+            // What the host sends, whether the deadline passes before that and
+            // stdin ends after it, whether a log may still go, and the outcome.
+            for (control, expires, ends, logs, outcome) in [
+                (whole, false, false, true, "cancelled"),
+                (whole, true, false, true, "cancelled"),
+                (nothing, true, false, false, "deadline-exceeded"),
+                (invalid, false, false, false, "protocol-failed"),
+                (invalid, true, false, false, "protocol-failed"),
+                (part, false, false, true, "protocol-failed"),
+                (part, true, false, false, "protocol-failed"),
+                (part, false, true, false, "protocol-failed"),
+                (nothing, false, true, true, "completed"),
+            ] {
+                scope.spawn(move || {
+                    let (input, mut host) = wire::pipe();
+                    let deadline = expires.then(|| unix_ms() + 1000);
+                    let blocked = Blocked::new(input, true, deadline, move |ctx| {
+                        if log {
+                            assert_eq!(ctx.log(LogLevel::Info, "", ()).is_ok(), logs);
+                            // A log that was dropped leaves the limits alone.
+                            assert_eq!(ctx.log_count.get(), u64::from(logs));
+                            assert_eq!(ctx.transcript_bytes.get() > 0, logs);
+                        }
+                        finish(ctx);
+                    });
+                    if let Some(deadline) = deadline {
+                        sleep_past(deadline);
+                    }
+                    assert_eq!(blocked.sent(), 0);
+                    host.write_all(control).unwrap();
+                    let _open = (!ends).then_some(host);
+                    blocked.wait();
+                    assert_eq!(blocked.sent(), 0);
+                    let first = if log && logs { "1 log, 2" } else { "1" };
+                    assert_eq!(order(&blocked.drain()), format!("{first} {outcome}"));
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_waiting_terminal_is_chosen_once_there_is_room() {
+        interrupt_a_waiting_frame(false);
+    }
+
+    #[test]
+    fn a_waiting_log_is_checked_once_there_is_room() {
+        interrupt_a_waiting_frame(true);
+    }
+
+    #[test]
+    fn a_passed_deadline_outranks_the_activitys_own_fault() {
+        let long = "x".repeat(json::MAX_BYTES - 2);
+        for (expired, outcome) in [(false, "protocol-failed"), (true, "deadline-exceeded")] {
+            // What an undeclared activity or a panic gives, and a result that
+            // leaves no room for the rest of its frame.
+            let oversized = Outcome::completed(&long).unwrap();
+            for fault in [Outcome::ProtocolFailed, oversized] {
+                let (mut stdout, output) = wire::pipe();
+                let deadline = expired.then(|| unix_ms() + 1000);
+                let id = invocation(deadline);
+                let controls = wire::Controls::silent();
+                let ctx = Context::new(id, Map::new(), controls, output, false, true);
+                assert!(ctx.log(LogLevel::Info, &long, ()).is_err());
+                assert_eq!(ctx.interruption(), None);
+                if let Some(deadline) = deadline {
+                    sleep_past(deadline);
+                }
+                ctx.finish(fault).unwrap();
+                let mut bytes = Vec::new();
+                stdout.read_to_end(&mut bytes).unwrap();
+                assert_eq!(order(&split_frames(&bytes)), format!("1 {outcome}"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_started_frame_outlives_a_cancellation() {
+        let long = "x".repeat(json::MAX_BYTES / 2);
+        for (log, member, expected) in [
+            (true, "message", "1 log, 2 cancelled"),
+            (false, "result", "1 completed"),
+        ] {
+            let text = long.clone();
+            let (input, mut host) = wire::pipe();
+            let blocked = Blocked::new(input, false, None, move |ctx| {
+                if log {
+                    ctx.log(LogLevel::Info, &text, ()).unwrap();
+                    finish(ctx);
+                } else {
+                    ctx.finish(Outcome::completed(&text).unwrap()).unwrap();
+                }
+            });
+            assert!(blocked.sent() > 0);
+            host.write_all(&cancel("")).unwrap();
+            let frames = blocked.drain();
+            assert_eq!(order(&frames), expected);
+            assert!(json::decode(&frames[0]).unwrap()[member] == long);
+        }
+    }
+
+    #[test]
+    fn an_oversized_control_cannot_block_a_waiting_frame() {
+        let long = "x".repeat(json::MAX_BYTES / 2);
+        let largest = cancel(&"x".repeat(4 + json::MAX_BYTES - cancel("").len()));
+        // The log waits before its first byte, or after it has started.
+        for (full, excess, expected) in [
+            (true, 0, "1 log, 2 cancelled"),
+            (true, json::MAX_BYTES, "1 protocol-failed"),
+            (false, 0, "1 log, 2 cancelled"),
+            (false, json::MAX_BYTES, "1 log, 2 protocol-failed"),
+        ] {
+            let text = long.clone();
+            let (input, host) = wire::pipe();
+            let blocked = Blocked::new(input, full, None, move |ctx| {
+                let _ = ctx.log(LogLevel::Info, &text, ());
+                finish(ctx);
+            });
+            let host = blocked.receive(host, largest.clone());
+            let _open = blocked.receive(host, vec![0; excess]);
+            assert_eq!(blocked.sent() == 0, full);
+            assert_eq!(order(&blocked.drain()), expected);
+        }
+    }
+
+    #[test]
+    fn a_failed_read_is_not_a_failed_write() {
+        for input in wire::unreadable() {
+            let blocked = Blocked::new(input, true, None, finish);
+            assert_eq!(blocked.sent(), 0);
+            assert_eq!(order(&blocked.drain()), "1 protocol-failed");
+        }
+    }
+
+    #[test]
+    fn a_cancellation_refuses_no_portable_log() {
+        let cancel = cancel("");
+        // It lands at another point between two logs, or within one, each time.
+        for _ in 0..500 {
+            let (input, mut host) = wire::pipe();
+            let (stdout, output) = wire::pipe();
+            let handler = thread::spawn(move || {
+                let id = invocation(None);
+                let controls = wire::Controls::portable(input);
+                let ctx = Context::new(id, Map::new(), controls, output, false, true);
+                for _ in 0..100 {
+                    ctx.log(LogLevel::Info, "", ()).unwrap();
+                }
+            });
+            while ioctl_fionread(&stdout).unwrap() == 0 && !handler.is_finished() {
+                thread::yield_now();
+            }
+            // The handler may have finished by now.
+            let _ = host.write_all(&cancel);
+            handler.join().unwrap();
+        }
     }
 
     #[test]
@@ -716,6 +1075,31 @@ mod tests {
         });
         assert_eq!(frames.len(), 1);
         assert_eq!(json::decode(&frames[0]).unwrap()["type"], "completed");
+    }
+
+    #[test]
+    fn only_a_portable_attempt_stops_at_64_levels() {
+        let nested = |depth: usize| (1..depth).fold(json!({}), |value, _| json!({"a": value}));
+        let kind = |frame: &Vec<u8>| json::decode(frame).unwrap()["type"].clone();
+        for (portable, depth, fits) in [(true, 64, true), (true, 65, false), (false, 65, true)] {
+            let mut frames = attempt_as(portable, |ctx| {
+                let value = nested(depth);
+                assert_eq!(ctx.result_fits(&value), fits);
+                assert_eq!(ctx.log(LogLevel::Info, "", &value).is_ok(), fits);
+                Outcome::completed(value).unwrap()
+            });
+            frames.extend(attempt_as(portable, |_| {
+                let mut error = ActivityError::new("nested", "Too deep.");
+                error.details = serde_json::from_value(nested(depth)).unwrap();
+                Outcome::Failed(error)
+            }));
+            let sent: Vec<_> = frames.iter().map(kind).collect();
+            if fits {
+                assert_eq!(sent, ["log", "completed", "failed"]);
+            } else {
+                assert_eq!(sent, ["protocol-failed", "protocol-failed"]);
+            }
+        }
     }
 
     #[test]

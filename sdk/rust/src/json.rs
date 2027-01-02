@@ -83,6 +83,84 @@ pub fn decode(bytes: &[u8]) -> Option<Value> {
     (members(&value)? == written).then_some(value)
 }
 
+/// A decimal's significant digits and power of ten, however it is spelled.
+fn decimal(number: &str) -> Option<(String, i64)> {
+    let (mantissa, exponent) = number.split_once(['e', 'E']).unwrap_or((number, "0"));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{fraction}");
+    let kept = digits.trim_end_matches('0');
+    let significant = kept.trim_start_matches(['-', '0']);
+    if significant.is_empty() {
+        return Some((String::new(), 0));
+    }
+    // No text of at most 1 MiB needs a larger exponent for a finite double.
+    let exponent = i64::from(exponent.parse::<i32>().ok()?);
+    let power = exponent - fraction.len() as i64 + (digits.len() - kept.len()) as i64;
+    Some((significant.to_owned(), power))
+}
+
+/// Whether the shortest decimal for a number's double is the number itself.
+fn survives(number: &str) -> bool {
+    let shortest = number.parse().ok().and_then(Number::from_f64);
+    shortest.is_some_and(|shortest| {
+        let written = decimal(number);
+        written.is_some() && written == decimal(&shortest.to_string())
+    })
+}
+
+/// The number tokens in JSON that has already been parsed.
+fn numbers(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        loop {
+            let start = text.find(|c: char| matches!(c, '"' | '-' | '0'..='9'))?;
+            text = &text[start..];
+            if let Some(mut string) = text.strip_prefix('"') {
+                while let Some(escape) = string.find(['"', '\\']) {
+                    let closed = string.as_bytes()[escape] == b'"';
+                    string = &string[escape + 1..];
+                    if closed {
+                        break;
+                    }
+                    // Whatever was escaped is ASCII.
+                    string = &string[1..];
+                }
+                text = string;
+                continue;
+            }
+            let end = text.find([',', ']', '}', ' ', '\t', '\n', '\r']);
+            let (number, rest) = text.split_at(end.unwrap_or(text.len()));
+            text = rest;
+            return Some(number);
+        }
+    })
+}
+
+/// Store `1.0` and `1e2` as the integers they are, so that they deserialize
+/// into an integer type. `decode` has checked that an `i64` can hold them.
+fn whole(value: &mut Value) {
+    match value {
+        Value::Number(number) => {
+            if let Some(n) = number.as_f64().filter(|n| n.fract() == 0.0) {
+                *number = (n as i64).into();
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(whole),
+        Value::Object(fields) => fields.values_mut().for_each(whole),
+        _ => {}
+    }
+}
+
+/// Read one value for the portable contract. Unlike [`decode`], refuse a
+/// decimal that a double would round, and read an integer in any spelling.
+pub(crate) fn decode_exact(bytes: &[u8]) -> Option<Value> {
+    let mut value = decode(bytes)?;
+    if !numbers(std::str::from_utf8(bytes).ok()?).all(survives) {
+        return None;
+    }
+    whole(&mut value);
+    Some(value)
+}
+
 /// Whether a JSON value stays within `max_depth` levels of nested containers.
 pub(crate) fn within_depth(value: &Value, max_depth: usize) -> bool {
     match value {
@@ -200,6 +278,42 @@ pub fn encode(value: &Value) -> Option<Vec<u8>> {
     (bytes.len() <= MAX_BYTES).then_some(bytes)
 }
 
+/// Array indexes in numeric order, then other keys by UTF-16 code unit.
+fn canonical_order(key: &str) -> (u32, Vec<u16>) {
+    let index = key.parse().ok().filter(|n: &u32| n.to_string() == key);
+    (index.unwrap_or(u32::MAX), key.encode_utf16().collect())
+}
+
+/// Write JSON in the portable contract's canonical form. Two values that mean
+/// the same JSON, such as `1` and `1.0`, have the same text. Object keys that
+/// are array indexes come first, in numeric order. The others follow in order
+/// of their UTF-16 code units. This doesn't refuse what the contract does, such
+/// as `-0.0` or an integer beyond 2⁵³ − 1, so check other input first.
+pub fn canonical(value: &Value) -> String {
+    match value {
+        Value::Array(items) => {
+            let items: Vec<_> = items.iter().map(canonical).collect();
+            format!("[{}]", items.join(","))
+        }
+        Value::Object(fields) => {
+            let mut fields: Vec<_> = fields.iter().collect();
+            fields.sort_by_cached_key(|(key, _)| canonical_order(key));
+            let fields: Vec<_> = fields
+                .into_iter()
+                .map(|(key, item)| canonical(&key.as_str().into()) + ":" + &canonical(item))
+                .collect();
+            format!("{{{}}}", fields.join(","))
+        }
+        scalar => {
+            let mut text = Vec::new();
+            scalar
+                .serialize(&mut Serializer::with_formatter(&mut text, HostNumbers))
+                .expect("a scalar in memory");
+            String::from_utf8(text).expect("serde_json writes UTF-8")
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -226,6 +340,62 @@ mod tests {
             assert_eq!(decode(text.as_bytes()), None, "{text}");
         }
         assert_eq!(decode(b"\"\xff\""), None);
+    }
+
+    #[test]
+    fn exact_numbers_keep_their_decimal_value() {
+        for (text, number) in [
+            ("1.0", json!(1)),
+            ("1e2", json!(100)),
+            ("0e2", json!(0)),
+            ("1.50", json!(1.5)),
+            ("10e-8", json!(1e-7)),
+            ("1.00E-6", json!(1e-6)),
+            ("5e-324", json!(5e-324)),
+            ("-9007199254740991.0", json!(-9007199254740991_i64)),
+            ("2.9802322387695312e-8", json!(2.0_f64.powi(-25))),
+        ] {
+            assert_eq!(decode_exact(text.as_bytes()), Some(number), "{text}");
+        }
+        for (text, rounded) in [
+            ("0.10000000000000001", true),
+            ("1.0000000000000001", true),
+            ("1e-324", true),
+            ("1e-400", true),
+            ("1e-99999999999", true),
+            ("-0.000e+2", false),
+            ("9007199254740992.0", false),
+        ] {
+            let nested = format!(r#"{{"0.1\\":["\"0.1",0.1, {text} ]}}"#);
+            assert_eq!(decode(nested.as_bytes()).is_some(), rounded, "{text}");
+            assert_eq!(decode_exact(nested.as_bytes()), None, "{text}");
+        }
+        // Digits in a string are not a number.
+        let text = r#"{"1e-400\"":"1.0000000000000001\\","a":-1.5e-7}"#;
+        assert_eq!(decode_exact(text.as_bytes()), decode(text.as_bytes()));
+        assert!(decode_exact(text.as_bytes()).is_some());
+    }
+
+    #[test]
+    fn canonical_text_orders_keys_as_javascript_does() {
+        let value = json!({
+            "b": [1.5, {"z": null, "a": true}],
+            "\u{e000}": 1,
+            "\u{10000}": 2,
+            "10": 3,
+            "2": 4,
+            "01": 5,
+            "4294967295": 6,
+            "4294967294": 7,
+            "": "\u{1f}\n\"\u{2028}"
+        });
+        let text = concat!(
+            r#"{"2":4,"10":3,"4294967294":7,"":"\u001f\n\""#,
+            "\u{2028}",
+            r#"","01":5,"4294967295":6,"b":[1.5,{"a":true,"z":null}],"#,
+            "\"\u{10000}\":2,\"\u{e000}\":1}"
+        );
+        assert_eq!(canonical(&value), text);
     }
 
     #[test]

@@ -5,6 +5,8 @@
 //! and every activity you register. To run without Node, return
 //! `wharfie_resident::run(app, include_str!("app.json"))` from `main`.
 //! For a native program in a Node-hosted package, use [`App::run`] as below.
+//! To try the draft contract that lets either of two engines host the program,
+//! see [`portable`].
 //!
 //! ```no_run
 //! use std::process::ExitCode;
@@ -45,6 +47,7 @@ mod context;
 mod finite;
 mod json;
 mod mcp;
+pub mod portable;
 mod protocol;
 mod wire;
 
@@ -104,6 +107,7 @@ pub struct App {
     mapper: Option<Mapper>,
     activities: HashMap<String, Registered>,
     mcp_tools: mcp::McpTools,
+    portable: bool,
 }
 
 impl App {
@@ -253,6 +257,32 @@ impl App {
             .map(|(id, _)| id.as_str())
     }
 
+    /// Serve the draft [`portable`] contract instead of the hosts that exist
+    /// today. Nothing else selects it, and [`App::run`] then refuses to map
+    /// arguments or run an activity directly for them. A workflow step looks
+    /// the same to both, so don't package the result for a Node host or pass
+    /// it to `wharfie_resident::run`.
+    ///
+    /// The handlers stay the same. The differences are on the outside:
+    ///
+    /// - The roles are `cli`, `mapper` and `activity`. So the CLI's children
+    ///   inherit `WHARFIE_NATIVE_MODE` too. Remove it before you start another
+    ///   Wharfie program from the CLI, because today's programs refuse `cli`.
+    /// - A mapper sends one framed reply. If it returns an error, or a value
+    ///   that can't be sent, the program sends nothing and exits with status 2.
+    /// - A number from the host that a double would round is refused. Each
+    ///   input, result, set of log fields and set of error details has at most
+    ///   64 levels of nesting.
+    /// - If the first frame is invalid, the program sends nothing and exits
+    ///   with status 64 before any handler runs.
+    /// - [`Context::log`] still works after a cancellation, for cleanup, and
+    ///   takes in a cancellation while the host isn't reading.
+    /// - Managed effects and MCP tools are unavailable.
+    pub fn portable(mut self) -> Self {
+        self.portable = true;
+        self
+    }
+
     /// Take the role that the host selected, or run the CLI. Return the result
     /// from `main` without printing anything first.
     ///
@@ -267,7 +297,9 @@ impl App {
     /// [`App::run`] for a host that received the arguments some other way.
     #[doc(hidden)]
     pub fn run_with(self, args: Vec<OsString>) -> ExitCode {
-        let Some(mode) = env::var_os(host::MODE) else {
+        let portable = self.portable;
+        let mode = env::var_os(host::MODE).filter(|mode| !(portable && mode == "cli"));
+        let Some(mode) = mode else {
             return match self.cli {
                 Some(cli) => cli(args),
                 None => {
@@ -280,18 +312,16 @@ impl App {
             Some(place) => report(format_args!("panicked at {place}")),
             None => report("panicked"),
         }));
-        let result = match mode.to_str() {
-            Some("map") => map(self.mapper, args),
-            Some(kind)
-                if (kind == "activity" || kind == host::ACTIVITY_EFFECTS_MODE)
-                    && args.is_empty() =>
-            {
-                protocol::run(self.activities, kind == host::ACTIVITY_EFFECTS_MODE)
-                    .map(|()| ExitCode::SUCCESS)
-                    .map_err(|error| error.to_string())
-            }
-            Some(kind) if kind == "activity" || kind == host::ACTIVITY_EFFECTS_MODE => {
-                Err("an activity takes no arguments".into())
+        let result = match (mode.to_str(), portable) {
+            (Some("map"), false) | (Some("mapper"), true) => map(self.mapper, args, portable),
+            (Some("activity"), _) | (Some(host::ACTIVITY_EFFECTS_MODE), false) => {
+                if args.is_empty() {
+                    let effects = mode == host::ACTIVITY_EFFECTS_MODE;
+                    protocol::run(self.activities, effects, portable)
+                        .map_err(|error| error.to_string())
+                } else {
+                    Err("an activity takes no arguments".into())
+                }
             }
             _ => Err(format!("unknown {}", host::MODE)),
         };
@@ -302,7 +332,10 @@ impl App {
     }
 }
 
-fn map(mapper: Option<Mapper>, args: Vec<OsString>) -> Result<ExitCode, String> {
+/// The portable contract's status for arguments that give no workflow input.
+const NO_INPUT: u8 = 2;
+
+fn map(mapper: Option<Mapper>, args: Vec<OsString>, portable: bool) -> Result<ExitCode, String> {
     let mapper = mapper.ok_or("this program has no argument mapper")?;
     let mut output = wire::take_stdout().map_err(|error| error.to_string())?;
     let input = match mapper(args) {
@@ -310,12 +343,22 @@ fn map(mapper: Option<Mapper>, args: Vec<OsString>) -> Result<ExitCode, String> 
         Err(error) => {
             // The person who typed these arguments reads this.
             _ = writeln!(io::stderr(), "{error}");
-            return Ok(ExitCode::FAILURE);
+            return Ok(ExitCode::from(if portable { NO_INPUT } else { 1 }));
         }
     };
-    let bytes = json::encode(&input).ok_or("workflow input exceeds 1 MiB")?;
-    output
-        .write_all(&bytes)
-        .map(|()| ExitCode::SUCCESS)
+    let sent = if portable {
+        let reply = json::within_depth(&input, protocol::MAX_PORTABLE_DEPTH)
+            .then(|| serde_json::json!({"processVersion": 1, "input": input}))
+            .and_then(|reply| json::encode(&reply));
+        let Some(bytes) = reply else {
+            report("workflow input exceeds 1 MiB or 64 levels");
+            return Ok(ExitCode::from(NO_INPUT));
+        };
+        wire::send(&output, &bytes)
+    } else {
+        let bytes = json::encode(&input).ok_or("workflow input exceeds 1 MiB")?;
+        output.write_all(&bytes)
+    };
+    sent.map(|()| ExitCode::SUCCESS)
         .map_err(|error| error.to_string())
 }
