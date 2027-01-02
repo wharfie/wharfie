@@ -3,6 +3,7 @@ import argparse
 from contextlib import closing
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -13,7 +14,7 @@ from unittest.mock import patch
 
 from boundaries import admission
 from contract import Violation
-from processes import EntryAudit, until
+from processes import EntryAudit, ReceiptReads, RustChannel, until
 from recovery import delayed_reporter, finish_app, fire_cut, guard, held, interrupted_drain, prepared_exit
 from roots import race
 from run import paired, peer
@@ -312,6 +313,9 @@ class Cuts(unittest.TestCase):
                 ("ignore-withhold", owner, "guard-exit-evidence"),
                 ("ignore-withhold", live, "guard-exit-evidence"),
                 ("socket-seal-read", live, "guard-exit-evidence"),
+                ("socket-seal-preadv2", live, "unobserved-confirmation"),
+                # Its seal still has a reader after the owner's death.
+                ("socket-leaked-end", owner, "guard-exit-evidence"),
                 ("socket-receipt-read", live, "guard-exit-evidence"),
                 ("socket-early-withhold", live, "guard-delivery"),
                 ("early-settle", live, "live-before-stop"),
@@ -324,6 +328,35 @@ class Cuts(unittest.TestCase):
                 else:
                     with fresh(cfg, "guard-01", trial) as t:
                         guard(t)
+
+    def test_a_hidden_read_cannot_pass_for_an_unread_confirmation(self):
+        pid = os.getpid()  # stands in for a worker at each syscall entry
+        gate = RustChannel.__new__(RustChannel)
+        gate.confirmation = bytes
+        near, far = socket.socketpair()
+        with near, far, tempfile.TemporaryFile() as receipt, tempfile.TemporaryFile() as frames:
+            name = os.readlink(f"/proc/self/fd/{near.fileno()}")
+            audit = SimpleNamespace(responses={name: gate}, channels={7: gate})
+            observer = SimpleNamespace(caller=lambda _: pid, launchers={pid: audit})
+            sources = {(info.st_dev, info.st_ino): (0, None)
+                       for info in (os.fstat(f.fileno()) for f in (receipt, frames))}
+            files = SimpleNamespace(observer=observer, sources=sources)
+            app = SimpleNamespace(parent=7)
+            # Each syscall with the index of the descriptor it reads.
+            copies = [(9, 4), (40, 1), (275, 0), (276, 0), (326, 0)]
+            for source, calls in [(near, [(275, 0), (276, 0), (299, 0), (327, 0)]),
+                                  (receipt, copies), (frames, copies)]:
+                for number, index in calls:
+                    reads = ReceiptReads(files)
+                    args = [0]*6
+                    args[index] = source.fileno()
+                    with self.subTest(number=number, transcript=source is frames):
+                        self.assertIsNone(reads.observe(pid, number, args))
+                        if source is frames:  # says nothing about the group
+                            self.assertEqual(reads.confirmation(app, frames.fileno()), b"")
+                            continue
+                        with self.assertRaisesRegex(Violation, "^unobserved-confirmation$"):
+                            reads.confirmation(app, frames.fileno())
 
     def test_unchanged_replay_and_no_private_release_copy(self):
         for fault, rule in [("release-copy", "release-capture"), ("replay-file", "deleted-replay")]:

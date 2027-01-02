@@ -384,6 +384,9 @@ class Trial:
     def receipt(self, worker, op):
         def acquired(command):
             require(command.proc.returncode is None, "acquisition-alive")
+            # A line that never stopped at the audit has no order against its
+            # commit. Fail it instead of skipping the check.
+            require(self.observer.check_receipt is None or command.acquired, "acquisition-commit")
             command.line = bytes(command.out)
             command.epoch = self.epoch + 1
             same(self.read_public(command, command.line), document("worker", epoch=command.epoch),

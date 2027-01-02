@@ -4,6 +4,7 @@ from contextlib import redirect_stdout
 from copy import deepcopy
 import ctypes
 import errno
+import fcntl
 import io
 import os
 from pathlib import Path
@@ -15,7 +16,8 @@ import time
 import unittest
 from unittest.mock import patch
 
-from boundaries import admission, codec_inputs, inspect_stage, private_codec, race as admit_race
+from boundaries import (admission, codec_inputs, inspect_stage, private_codec, race as admit_race,
+                        root_exclusive)
 from contract import MANIFEST, TRIALS, Violation, canonical, identity, matrix, packed, sha
 from probes import (IDENTITY, consent_checks, corrupt, extra_rows, link_source, mutation, retained_link,
                     vector_trial)
@@ -139,6 +141,11 @@ class Judge(unittest.TestCase):
                           audit=EntryAudit(SIGNAL_CALLS, check))
             self.assertEqual(cmd.finish(), (0, b"", b""))
             self.assertEqual(calls, [(62, (cmd.proc.pid, signal.SIGCONT))])
+        # Audits that open the descriptor themselves would find no such file.
+        folder, high = os.open("/", os.O_RDONLY | os.O_DIRECTORY), 1 << 32
+        self.addCleanup(os.close, folder)
+        self.assertTrue(root_exclusive(os.fstat(folder), os.getpid(), (high | folder, high | fcntl.LOCK_EX)))
+        self.assertEqual(LaunchAudit(None).target(1, 1, (high | 5,)), "/proc/1/fd/5")
 
     def test_interrupted_observation_cannot_count_as_no_traffic(self):
         for audit, role in [(True, "audit"), (False, "writer")]:
@@ -658,10 +665,24 @@ class Judge(unittest.TestCase):
                         self.assertRaisesRegex(Violation, "^guard-publication$"):
                     audit.observe(pid, 74, (store.fileno(),))
 
+            def rename(*names):
+                paths = [ctypes.create_string_buffer(os.fsencode(os.path.join(root, name))) for name in names]
+                return audit.observe(pid, 82, [ctypes.addressof(path) for path in paths])
+
+            # Replacing the directory replaces the store inside it.
+            with self.assertRaisesRegex(Violation, "^guard-publication$"):
+                rename("staged", "portable-rust")
+            rename("staged", "portable-rust/attempts/evidence")(0)
+
     def test_acquisition_commits_before_its_line(self):
         # The worker finishes the commit at once after writing its line, so
         # only a read before that write can see what was durable.
         with peer(options, "early-receipt") as cfg, \
+                self.assertRaisesRegex(Violation, "^acquisition-commit$"), \
+                fresh(cfg, "guard-01", "owner-finish") as t:
+            held(t)
+        # A correct line that the audit never stopped has no order either.
+        with peer(options) as cfg, patch.object(LaunchAudit, "acquiring", return_value=False), \
                 self.assertRaisesRegex(Violation, "^acquisition-commit$"), \
                 fresh(cfg, "guard-01", "owner-finish") as t:
             held(t)

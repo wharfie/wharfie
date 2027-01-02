@@ -803,7 +803,9 @@ class LaunchAudit(EntryAudit):
                 names.append(lookup(pid, 2, args[1:]))
             elif number in (264, 265, 316):  # renameat*, linkat
                 names.append(lookup(pid, 257, args[2:]))
-            return not members.isdisjoint(names)
+            # Exchanging a directory above a member replaces the member too.
+            return any(member == name or member.startswith(name + "/")
+                       for member in members for name in names)
         info = os.stat(self.target(pid, number, args))
         for name in members:
             with suppress(FileNotFoundError, NotADirectoryError):
@@ -1222,7 +1224,7 @@ class ReceiptReads(EntryAudit):
     def __init__(self, files):
         self.files, self.observer = files, files.observer
         self.data = {}
-        self.opaque = False
+        self.opaque = set()  # inodes read without showing us the bytes
         super().__init__((*self.READS, *self.OTHER), self.observe)
 
     def observe(self, pid, number, args):
@@ -1234,18 +1236,20 @@ class ReceiptReads(EntryAudit):
         except FileNotFoundError:
             return  # not an open fd, so the call fails
         obs = self.observer
-        if stat.S_ISSOCK(info.st_mode):
-            # RustChannel records ordinary reads of the guard's socket.
-            if number not in self.READS:
-                audit = obs.launchers.get(obs.caller(pid))
-                self.opaque |= bool(audit) and os.readlink(path) in audit.responses
-            return
         key = info.st_dev, info.st_ino
+        if stat.S_ISSOCK(info.st_mode):
+            # RustChannel records only the reads that LaunchAudit traces. A
+            # preadv2 at the current position takes bytes off a socket too.
+            if number not in LaunchAudit.READ:
+                audit = obs.launchers.get(obs.caller(pid))
+                if audit and os.readlink(path) in audit.responses:
+                    self.opaque.add(key)
+            return
         source = self.files.sources.get(key)
         if source is None or thread_group(pid) == source[0]:
             return  # not guard evidence, or the guard itself
         if number not in self.READS:
-            self.opaque = True
+            self.opaque.add(key)
             return
         vectors = buffers(pid, number, args)
         data = self.data.setdefault(key, bytearray())
@@ -1266,9 +1270,9 @@ class ReceiptReads(EntryAudit):
         gate = obs.launchers[obs.caller(app.parent)].channels[app.parent]
         if not isinstance(gate, RustChannel):
             return None
-        require(not self.opaque, "unobserved-confirmation")
         info = os.fstat(transcript)
         other = info.st_dev, info.st_ino
+        require(self.opaque <= {other}, "unobserved-confirmation")
         return gate.confirmation(b"".join(data for key, data in self.data.items() if key != other))
 
 

@@ -61,13 +61,15 @@ evidence in that interval, but `guard-publication` refuses any descendant's
 change to the database, its journal or a replacement for as long as the
 worker lives. Otherwise a guard could commit STARTED after receiving its
 permission, or an abandonment that looks like the worker's. This covers
-opens, writes, copies, renames, links, unlinks, truncation and sync. It
-does not see stores through a shared mapping or asynchronous I/O.
+opens, writes, copies, renames, links, unlinks, truncation and sync, and
+path calls on a directory above the store. It does not see stores through
+a shared mapping or asynchronous I/O.
 
 In the trials in [recovery.py](recovery.py) that hold or interrupt the first
 activity, also stop the first byte of each acquisition line and require the
-new epoch to be committed already. No clock bounds those replies. The timer
-trials keep the undelayed receipt.
+new epoch to be committed already. A line that arrives without that stop
+fails too. No clock bounds those replies. The timer trials keep the
+undelayed receipt.
 
 Resume the send and observe its successful return or
 the guard's complete receipt before starting a private reader. Synchronous

@@ -189,6 +189,10 @@ from accepted syscall results after the `withhold-exit` hit:
 | `received` | Every byte returned by the worker's reads of its end, including peeks, or of the `.exit` file. Any byte fails. |
 | `live` | Whether the worker outlived the guard. |
 
+A read that hides its bytes from these samples fails `unobserved-confirmation`:
+`preadv2`, `recvmmsg` or a kernel copy on the socket, or a mapping or kernel
+copy of the `.exit` file.
+
 For `live-exit-unconfirmed` sample after the ABANDONED transaction. The Rust
 worker reaps its guard before it reads a seal, so a sample at the reap would
 also accept an engine that withholds nothing. `sent` must be the complete

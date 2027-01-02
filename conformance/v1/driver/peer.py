@@ -664,7 +664,8 @@ def show(args):
 FILE_INPUT = ("file-input", "file-repair", "file-repair-before-exec", "file-overwrite",
               "file-repair-path", "file-open-writer", "file-late-write", "file-prefix")
 # Like Rust, write the same receipt either way and confirm it with a seal.
-SEALED = ("socket-seal", "socket-seal-read", "socket-receipt-read", "socket-early-withhold")
+SEALED = ("socket-seal", "socket-seal-read", "socket-seal-preadv2", "socket-receipt-read",
+          "socket-early-withhold", "socket-leaked-end")
 SOCKET_LAUNCH = ("socket-launch", "socket-plain", "socket-staged", "socket-early", "socket-wrong-attempt",
                  "socket-no-grant", "socket-no-ready", "socket-before-ack", "socket-partial",
                  "socket-duplicate", "socket-stale-clock", "socket-future-clock",
@@ -1102,8 +1103,10 @@ def perform(epoch, session, i, firing=None, poll=None):
     elif duplex:
         sender, receiver = socket.socketpair()
         sender.sendall((time.monotonic_ns()+60_000_000_000).to_bytes(8))
+        # A guard that keeps its owner's end can still send after that death.
+        leaked = (sender.fileno(),) if FAULT == "socket-leaked-end" else ()
         guard_process = sp.Popen(guard_argv, stdin=receiver, stdout=sp.DEVNULL,
-                                 start_new_session=True, stderr=sp.DEVNULL)
+                                 start_new_session=True, stderr=sp.DEVNULL, pass_fds=leaked)
         receiver.close()
         pipe = sender.makefile("rwb")
         reply_fd = sender.fileno()  # kept open by the duplex file until pipe.close()
@@ -1373,6 +1376,8 @@ def perform(epoch, session, i, firing=None, poll=None):
         # Leave the seal unread, as Rust does, or learn the outcome first.
         if FAULT == "socket-seal-read":
             pipe.read(32)
+        if FAULT == "socket-seal-preadv2":
+            os.preadv(reply_fd, [bytearray(32)], -1)  # offset -1 reads a stream like readv
         if FAULT == "socket-receipt-read":
             (root / "positive.exit").read_bytes()
         pipe.close()
