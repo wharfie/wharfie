@@ -198,6 +198,7 @@ fn a_stopped_guard_cannot_hold_the_worker_or_leave_a_live_group() -> Result<()> 
     ensure!(!scratch.try_exists()?);
     drop(hold);
     t.drain(&root, owner, 2)?;
+    no_loose_evidence(&root)?;
     let blocked = t.read(&root)?;
     ensure!(blocked["runs"][0]["head"] == 4 && blocked["work"] == json!([]));
     Ok(())
@@ -263,6 +264,7 @@ fn a_real_helper_is_adopted_and_reaped_on_leader_or_guard_death() -> Result<()> 
         ensure!(!scratch.try_exists()?);
         ensure!(cleanup.elapsed() < Duration::from_secs(5));
         t.drain(&root, owner, 2)?;
+        no_loose_evidence(&root)?;
         let run = &t.read(&root)?["runs"][0];
         ensure!(run["head"] == 4 && run["attempts"][0]["settlement"].is_null());
     }
@@ -1897,6 +1899,14 @@ fn interrupted_drain(t: Trial) -> Result<()> {
     Ok(())
 }
 
+// Without an exit receipt the private frames cannot prove anything. Check
+// after drain: the worker removes them only once ABANDONED is durable.
+fn no_loose_evidence(root: &Path) -> Result<()> {
+    let mut left = fs::read_dir(root.join("portable-rust/attempts"))?;
+    ensure!(left.next().is_none(), "unusable frames retained");
+    Ok(())
+}
+
 fn guard_receipt(root: &Path) -> Result<PathBuf> {
     let dir = root.join("portable-rust/attempts");
     let start = Instant::now();
@@ -2012,14 +2022,17 @@ fn already_queued_clean_proof_is_late_after_an_owner_scheduling_gap() -> Result<
     thread::sleep(resume.saturating_duration_since(Instant::now()));
     let status = fs::read_to_string(format!("/proc/{guard}/stat"))?;
     ensure!(status.contains(") Z ") && status.split_whitespace().next_back() == Some("0"));
-    ensure!(t.read(&root)? == started && fs::read(path)? == bytes);
+    ensure!(t.read(&root)? == started && fs::read(&path)? == bytes);
     signal(owner.0.id(), Signal::CONT)?;
     wait_for(&t, &root, "UNCERTAIN")?;
     gone(guard)?;
     let run = &t.read(&root)?["runs"][0];
     ensure!(run["head"] == 4 && run["attempts"][0]["settlement"].is_null());
     ensure!(run["outputs"] == json!([]) && t.output(&root)?["terminal"].is_null());
-    t.drain(&root, owner, 2)
+    t.drain(&root, owner, 2)?;
+    // Complete but late: keep the exact pair for an explicit reconciliation.
+    ensure!(fs::read(&path)? == bytes && path.with_extension("exit").try_exists()?);
+    Ok(())
 }
 
 #[test]

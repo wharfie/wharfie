@@ -52,6 +52,11 @@ delivery paused keeps the input writer open through group reap. Drain
 and forced cleanup share five seconds from detection, subject to the
 original cap.
 
+After a live worker abandons an attempt it removes frames that have no
+exit receipt, such as rejected traffic or a killed guard. Nothing could
+later verify them. Keep a complete pair whose confirmation came late or
+was withheld, and everything left by a superseded worker.
+
 A complete wrong mapper reply, like a malformed activity frame, starts
 that shutdown as soon as it is read, even if the sender stays alive with
 stdout open. Admission is then refused as `MAPPER` without waiting for

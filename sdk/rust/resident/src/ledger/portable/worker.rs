@@ -422,8 +422,19 @@ impl Worker {
         let d = &self.stage.descriptor;
         let run = &session.run;
         let report = Submission::for_run(run)?;
+        let path = self
+            .directory
+            .join(crate::native::transcript_name(&report.fence));
+        let receipt = path.with_extension("exit");
         let Some(event) = event else {
             settle(db, d, &self.owner, run, &report, None)?;
+            // This launch has already reaped its guard. Frames without a
+            // synced receipt can never prove a clean exit, so nobody can
+            // use them. A late or unconfirmed pair stays as evidence.
+            if !receipt.try_exists()? {
+                runner.committed(&report.fence);
+                ensure!(!path.try_exists()?, Refusal::Io);
+            }
             return Ok(());
         };
         let (bytes, exit) = self.handoff.take()?;
@@ -470,13 +481,7 @@ impl Worker {
             &bytes,
         );
         runner.committed(&report.fence);
-        let path = self
-            .directory
-            .join(crate::native::transcript_name(&report.fence));
-        ensure!(
-            !path.try_exists()? && !path.with_extension("exit").try_exists()?,
-            Refusal::Io
-        );
+        ensure!(!path.try_exists()? && !receipt.try_exists()?, Refusal::Io);
         #[cfg(all(feature = "portable-test", debug_assertions))]
         {
             capture?;
