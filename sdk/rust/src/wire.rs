@@ -379,7 +379,27 @@ pub(crate) fn send(mut output: &File, payload: &[u8]) -> io::Result<()> {
     output.write_all(&frame(payload))
 }
 
-/// Leave no room in an empty pipe, and count the bytes that it took.
+/// A pipe's reader and writer.
+#[cfg(test)]
+pub(crate) fn pipe() -> (File, File) {
+    use std::os::fd::OwnedFd;
+    let (reader, writer) = io::pipe().unwrap();
+    (OwnedFd::from(reader).into(), OwnedFd::from(writer).into())
+}
+
+/// Stdin that can't be read: a socket whose peer closed without reading, which
+/// gives one error and then ends, and a directory, which gives one every time.
+#[cfg(test)]
+pub(crate) fn unreadable() -> [File; 2] {
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+    let (mut input, host) = UnixStream::pair().unwrap();
+    input.write_all(b"unread").unwrap();
+    drop(host);
+    [OwnedFd::from(input).into(), File::open("/").unwrap()]
+}
+
+/// Leave no room in an empty pipe, and count the bytes that it took. Whole
+/// pages leave none to add to the last one either.
 #[cfg(test)]
 pub(crate) fn fill(mut output: &File) -> usize {
     let mut filled = 0;
@@ -388,12 +408,14 @@ pub(crate) fn fill(mut output: &File) -> usize {
         if retry_on_intr(|| poll(&mut pipe, Some(&Timespec::default()))).unwrap() == 0 {
             return filled;
         }
-        filled += output.write(&[0; PIPE_BUF]).unwrap();
+        filled += output.write(&[0; 4096]).unwrap();
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+
     use super::*;
 
     #[test]
@@ -403,5 +425,32 @@ mod tests {
         assert!(length([0; 4]).is_err());
         assert!(length([0, 16, 0, 1]).is_err());
         assert!(length([255; 4]).is_err());
+    }
+
+    #[test]
+    fn a_frame_starts_without_reading_stdin() {
+        let (_stdout, output) = pipe();
+        let (input, mut host) = pipe();
+        host.write_all(b"control").unwrap();
+        let mut controls = Controls::portable(input);
+        controls.exchange(&output, &frame(b"{}")).unwrap();
+        assert!(!controls.partial());
+    }
+
+    #[test]
+    fn a_started_frame_outlives_a_failed_read() {
+        for input in unreadable() {
+            let (mut stdout, output) = pipe();
+            let received = thread::spawn(move || {
+                let mut bytes = Vec::new();
+                stdout.read_to_end(&mut bytes).map(|_| bytes)
+            });
+            let sent = frame(&b" ".repeat(MAX_BYTES));
+            let mut controls = Controls::portable(input);
+            controls.exchange(&output, &sent).unwrap();
+            drop(output);
+            assert!(received.join().unwrap().unwrap() == sent);
+            assert!(controls.poll_cancel("attempt").is_err());
+        }
     }
 }

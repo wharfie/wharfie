@@ -677,10 +677,15 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::fs;
     use std::io::Read;
     use std::os::fd::OwnedFd;
-    use std::thread;
-    use std::time::Duration;
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc;
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
+
+    use rustix::io::ioctl_fionread;
 
     use super::*;
 
@@ -727,55 +732,264 @@ mod tests {
         split_frames(&sent.join().unwrap().unwrap())
     }
 
-    #[test]
-    fn a_portable_frame_that_waits_for_room_notices_an_interruption() {
+    /// For example "1 log, 2 cancelled".
+    fn order(frames: &[Vec<u8>]) -> String {
+        let one = |frame: &Vec<u8>| {
+            let frame = json::decode(frame).unwrap();
+            format!("{} {}", frame["sequence"], frame["type"].as_str().unwrap())
+        };
+        frames.iter().map(one).collect::<Vec<_>>().join(", ")
+    }
+
+    /// The host's frame that cancels the attempt.
+    fn cancel(message: &str) -> Vec<u8> {
         let cancel = json!({
             "protocol": "wharfie.activity",
             "protocolVersion": 1,
             "type": "cancel",
             "attemptId": invocation(None).attempt_id,
-            "reason": {"code": "stop", "name": "Stop", "message": "", "details": {}},
+            "reason": {"code": "stop", "name": "Stop", "message": message, "details": {}},
         });
-        let pause = Duration::from_millis(200);
-        for (cancelled, logs, expected) in [
-            (true, false, vec!["cancelled"]),
-            (true, true, vec!["log", "cancelled"]),
-            (false, false, vec!["deadline-exceeded"]),
-            (false, true, vec!["deadline-exceeded"]),
-        ] {
-            let (mut reader, writer) = io::pipe().unwrap();
-            let (input, host) = io::pipe().unwrap();
-            let output = File::from(OwnedFd::from(writer));
-            let host = File::from(OwnedFd::from(host));
-            let filled = wire::fill(&output);
-            let deadline = (SystemTime::now() + pause / 2).duration_since(UNIX_EPOCH);
-            let deadline = deadline.unwrap().as_millis() as u64;
-            let control = cancelled.then(|| cancel.to_string());
-            let sent = thread::spawn(move || {
-                // Interrupt the attempt while it waits, and only then read.
-                thread::sleep(pause);
-                if let Some(control) = control {
-                    wire::send(&host, control.as_bytes()).unwrap();
-                }
-                let mut bytes = Vec::new();
-                reader.read_to_end(&mut bytes).unwrap();
-                bytes.split_off(filled)
+        wire::frame(cancel.to_string().as_bytes())
+    }
+
+    fn unix_ms() -> u64 {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        now.as_millis() as u64
+    }
+
+    fn finish(ctx: Context) {
+        let outcome = Outcome::completed("finished").unwrap();
+        ctx.finish(outcome).unwrap();
+    }
+
+    const PATIENCE: Duration = Duration::from_secs(10);
+
+    /// A portable attempt that waits for room in stdout.
+    struct Blocked {
+        stdout: File,
+        /// How much of what is in stdout isn't from the attempt.
+        filled: usize,
+        stat: PathBuf,
+        handler: JoinHandle<()>,
+    }
+
+    impl Blocked {
+        /// Run `handler` until it waits. With `full`, stdout has no room at all.
+        fn new(
+            input: File,
+            full: bool,
+            deadline: Option<u64>,
+            handler: impl FnOnce(Context) + Send + 'static,
+        ) -> Self {
+            let (stdout, output) = wire::pipe();
+            let filled = if full { wire::fill(&output) } else { 0 };
+            let (started, stat) = mpsc::channel();
+            let handler = thread::spawn(move || {
+                let task = fs::read_link("/proc/thread-self").unwrap_or_default();
+                let stat = Path::new("/proc").join(task).join("stat");
+                started.send(stat).unwrap();
+                let id = invocation(deadline);
+                let controls = wire::Controls::portable(input);
+                let ctx = Context::new(id, Map::new(), controls, output, false, true);
+                handler(ctx);
             });
-            let controls = wire::Controls::portable(File::from(OwnedFd::from(input)));
-            let id = invocation((!cancelled).then_some(deadline));
-            let ctx = Context::new(id, Map::new(), controls, output, false, true);
-            if logs {
-                let logged = ctx.log(LogLevel::Info, "", ());
-                assert_eq!(logged.is_ok(), cancelled);
+            let stat = stat.recv().unwrap();
+            let blocked = Self {
+                stdout,
+                filled,
+                stat,
+                handler,
+            };
+            blocked.wait();
+            blocked
+        }
+
+        /// Wait until the handler sleeps. Only a full stdout makes it do that.
+        /// Look more than once, because a busy loop can sleep for a moment.
+        fn wait(&self) {
+            if !cfg!(target_os = "linux") {
+                thread::sleep(Duration::from_millis(200));
+                return;
             }
-            ctx.finish(Outcome::completed("finished").unwrap()).unwrap();
-            let frames = split_frames(&sent.join().unwrap());
-            let kind = |frame: &Vec<u8>| json::decode(frame).unwrap()["type"].clone();
-            let sent: Vec<_> = frames.iter().map(kind).collect();
-            assert_eq!(sent, expected);
-            // A log that was dropped while it waited leaves no gap.
-            let number = |frame: &Vec<u8>| json::decode(frame).unwrap()["sequence"].clone();
-            assert!(frames.iter().map(number).eq(1..=frames.len()));
+            let limit = Instant::now() + PATIENCE;
+            let mut asleep = 0;
+            while asleep < 10 {
+                assert!(Instant::now() < limit, "the handler never waited");
+                let stat = fs::read_to_string(&self.stat).expect("the handler ended");
+                let (_, state) = stat.rsplit_once(") ").unwrap();
+                let sleeps = state.starts_with('S');
+                asleep = if sleeps { asleep + 1 } else { 0 };
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        /// How much the attempt has sent.
+        fn sent(&self) -> usize {
+            ioctl_fionread(&self.stdout).unwrap() as usize - self.filled
+        }
+
+        /// Write more than stdin may hold, so the handler has to take it in.
+        fn receive(&self, host: File, bytes: Vec<u8>) -> File {
+            let (written, done) = mpsc::channel();
+            thread::spawn(move || {
+                (&host).write_all(&bytes).unwrap();
+                written.send(host)
+            });
+            let host = done.recv_timeout(PATIENCE).expect("both sides wait");
+            self.wait();
+            host
+        }
+
+        /// Read every frame that the attempt sends.
+        fn drain(mut self) -> Vec<Vec<u8>> {
+            let mut bytes = Vec::new();
+            self.stdout.read_to_end(&mut bytes).unwrap();
+            self.handler.join().unwrap();
+            split_frames(&bytes[self.filled..])
+        }
+    }
+
+    /// Interrupt an attempt while its first frame waits with nothing sent. That
+    /// frame is a log or else the terminal.
+    fn interrupt_a_waiting_frame(log: bool) {
+        let whole = cancel("");
+        let whole = whole.as_slice();
+        let part = &whole[..whole.len() - 1];
+        let invalid = wire::frame(b"{}");
+        let invalid = invalid.as_slice();
+        let nothing: &[u8] = &[];
+        thread::scope(|scope| {
+            // What the host sends, whether the deadline passes before that and
+            // stdin ends after it, whether a log may still go, and the outcome.
+            for (control, expires, ends, logs, outcome) in [
+                (whole, false, false, true, "cancelled"),
+                (whole, true, false, true, "cancelled"),
+                (nothing, true, false, false, "deadline-exceeded"),
+                (invalid, false, false, false, "protocol-failed"),
+                (part, false, false, true, "protocol-failed"),
+                (part, true, false, false, "protocol-failed"),
+                (part, false, true, false, "protocol-failed"),
+                (nothing, false, true, true, "completed"),
+            ] {
+                scope.spawn(move || {
+                    let (input, mut host) = wire::pipe();
+                    let deadline = expires.then(|| unix_ms() + 1000);
+                    let blocked = Blocked::new(input, true, deadline, move |ctx| {
+                        if log {
+                            assert_eq!(ctx.log(LogLevel::Info, "", ()).is_ok(), logs);
+                            // A log that was dropped leaves the limits alone.
+                            assert_eq!(ctx.log_count.get(), u64::from(logs));
+                            assert_eq!(ctx.transcript_bytes.get() > 0, logs);
+                        }
+                        finish(ctx);
+                    });
+                    if let Some(deadline) = deadline {
+                        let left = deadline.checked_sub(unix_ms());
+                        let left = left.expect("the deadline passed too soon");
+                        thread::sleep(Duration::from_millis(left + 10));
+                    }
+                    assert_eq!(blocked.sent(), 0);
+                    host.write_all(control).unwrap();
+                    let _open = (!ends).then_some(host);
+                    blocked.wait();
+                    assert_eq!(blocked.sent(), 0);
+                    let first = if log && logs { "1 log, 2" } else { "1" };
+                    assert_eq!(order(&blocked.drain()), format!("{first} {outcome}"));
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_waiting_terminal_is_chosen_once_there_is_room() {
+        interrupt_a_waiting_frame(false);
+    }
+
+    #[test]
+    fn a_waiting_log_is_checked_once_there_is_room() {
+        interrupt_a_waiting_frame(true);
+    }
+
+    #[test]
+    fn a_started_frame_outlives_a_cancellation() {
+        let long = "x".repeat(json::MAX_BYTES / 2);
+        for (log, member, expected) in [
+            (true, "message", "1 log, 2 cancelled"),
+            (false, "result", "1 completed"),
+        ] {
+            let text = long.clone();
+            let (input, mut host) = wire::pipe();
+            let blocked = Blocked::new(input, false, None, move |ctx| {
+                if log {
+                    ctx.log(LogLevel::Info, &text, ()).unwrap();
+                    finish(ctx);
+                } else {
+                    ctx.finish(Outcome::completed(&text).unwrap()).unwrap();
+                }
+            });
+            assert!(blocked.sent() > 0);
+            host.write_all(&cancel("")).unwrap();
+            let frames = blocked.drain();
+            assert_eq!(order(&frames), expected);
+            assert!(json::decode(&frames[0]).unwrap()[member] == long);
+        }
+    }
+
+    #[test]
+    fn an_oversized_control_cannot_block_a_waiting_frame() {
+        let long = "x".repeat(json::MAX_BYTES / 2);
+        let largest = cancel(&"x".repeat(4 + json::MAX_BYTES - cancel("").len()));
+        // The log waits before its first byte, or after it has started.
+        for (full, excess, expected) in [
+            (true, 0, "1 log, 2 cancelled"),
+            (true, json::MAX_BYTES, "1 protocol-failed"),
+            (false, 0, "1 log, 2 cancelled"),
+            (false, json::MAX_BYTES, "1 log, 2 protocol-failed"),
+        ] {
+            let text = long.clone();
+            let (input, host) = wire::pipe();
+            let blocked = Blocked::new(input, full, None, move |ctx| {
+                let _ = ctx.log(LogLevel::Info, &text, ());
+                finish(ctx);
+            });
+            let host = blocked.receive(host, largest.clone());
+            let _open = blocked.receive(host, vec![0; excess]);
+            assert_eq!(blocked.sent() == 0, full);
+            assert_eq!(order(&blocked.drain()), expected);
+        }
+    }
+
+    #[test]
+    fn a_failed_read_is_not_a_failed_write() {
+        for input in wire::unreadable() {
+            let blocked = Blocked::new(input, true, None, finish);
+            assert_eq!(blocked.sent(), 0);
+            assert_eq!(order(&blocked.drain()), "1 protocol-failed");
+        }
+    }
+
+    #[test]
+    fn a_cancellation_refuses_no_portable_log() {
+        let cancel = cancel("");
+        // It lands at another point between two logs, or within one, each time.
+        for _ in 0..500 {
+            let (input, mut host) = wire::pipe();
+            let (stdout, output) = wire::pipe();
+            let handler = thread::spawn(move || {
+                let id = invocation(None);
+                let controls = wire::Controls::portable(input);
+                let ctx = Context::new(id, Map::new(), controls, output, false, true);
+                for _ in 0..100 {
+                    ctx.log(LogLevel::Info, "", ()).unwrap();
+                }
+            });
+            while ioctl_fionread(&stdout).unwrap() == 0 && !handler.is_finished() {
+                thread::yield_now();
+            }
+            // The handler may have finished by now.
+            let _ = host.write_all(&cancel);
+            handler.join().unwrap();
         }
     }
 
