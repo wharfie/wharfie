@@ -112,6 +112,7 @@ These experiments are outside the preview:
 
 - [Run JS/TS on the Rust resident](../experiments/rust-runtime/README.md#build-and-run-a-javascript-application) and compare the [Linux measurements](../experiments/rust-runtime/README.md#linux-results). Node remains the JS/TS package default.
 - [Run the trusted-node proof](guides/trusted-node-proof.md). Separate processes on one host exercise worker loss and rejoin. See the [roadmap](../ROADMAP.md) for the remaining work on cross-host recovery.
+- [Write a portable handler in Go](../sdk/go/README.md). It passes the engine-free SDK kit but doesn't run on an engine yet.
 - [Check Rust edits over SSH](../experiments/builders/candidate.md) for the `count-words` example or a registered Marginal build. Use a named Linux host or the [Marginal worker pilot](../experiments/builders/hetzner/README.md). [CodeBuild](../experiments/builders/serverless/README.md) is limited to offline previews.
 
 ## Maintainers and contributors

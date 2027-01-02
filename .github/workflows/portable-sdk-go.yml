@@ -1,0 +1,177 @@
+name: Portable SDK Go
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/portable-sdk-go.yml'
+      - 'conformance/v1/**'
+      - 'sdk/go/**'
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/portable-sdk-go.yml'
+      - 'conformance/v1/**'
+      - 'sdk/go/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portable-sdk-go-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+  CGO_ENABLED: '0'
+  GOTOOLCHAIN: go1.26.12
+
+jobs:
+  handler:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - name: Verify exact candidate and the pinned Go
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test "$(go env GOVERSION)" = "$GOTOOLCHAIN"
+          for module in sdk/go sdk/go/example; do
+            grep -Fx "go ${GOTOOLCHAIN#go}" "$module/go.mod"
+          done
+          {
+            echo "Candidate: $CANDIDATE_SHA"
+            go version
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Take every command and file from the guide
+        run: |
+          mkdir "$RUNNER_TEMP/guide"
+          awk -v dir="$RUNNER_TEMP/guide" '
+            /^```$/ && file { close(file); file = ""; next }
+            /^```/ { file = dir "/" substr($0, 4) "-" ++count[substr($0, 4)]; next }
+            file { print > file }
+          ' sdk/go/README.md
+          ls "$RUNNER_TEMP/guide" | tee "$RUNNER_TEMP/blocks"
+          # A new block needs a step that runs it.
+          printf '%s\n' go-1 sh-1 sh-2 sh-3 sh-4 sh-5 text-1 | cmp - "$RUNNER_TEMP/blocks"
+      - name: Build the example twice, once as the guide says
+        id: build
+        run: |
+          # The recorded build has only the committed SDK, in another directory and with its own cache.
+          mkdir "$RUNNER_TEMP/source"
+          git archive "$CANDIDATE_SHA" sdk/go | tar -x -C "$RUNNER_TEMP/source"
+          GOCACHE="$RUNNER_TEMP/cache" GOPROXY=off go -C "$RUNNER_TEMP/source/sdk/go/example" \
+            build -trimpath -buildvcs=false -o "$RUNNER_TEMP/recorded/" ./compiler ./handler
+          bash -e -o pipefail "$RUNNER_TEMP/guide/sh-3" | tee "$RUNNER_TEMP/printed"
+          grep -F '"kind":"wharfie.portable.descriptor"' "$RUNNER_TEMP/printed"
+          for program in compiler handler; do
+            cmp "$RUNNER_TEMP/recorded/$program" "$HOME/wharfie-go-example/$program"
+            digest=$(sha256sum < "$RUNNER_TEMP/recorded/$program" | cut -d' ' -f1)
+            grep -F "$digest" "$RUNNER_TEMP/printed"
+            echo "${program^^}_SHA256=$digest" >> "$GITHUB_ENV"
+            echo "$program: $digest" >> "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Run every kit case
+        run: |
+          echo "Suite: $(cat conformance/v1/sdk/suite.sha256)" >> "$GITHUB_STEP_SUMMARY"
+          bash -e -o pipefail "$RUNNER_TEMP/guide/sh-4" | tee "$RUNNER_TEMP/results"
+          sed 's/^/    /' "$RUNNER_TEMP/results" >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'ok 191 cases; 0 mutants' "$RUNNER_TEMP/results"
+      - name: Check what the two programs contain
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          absent() {
+            # 1 means no match. An error gives 2.
+            local status=0
+            grep "$@" || status=$?
+            test "$status" = 1
+          }
+          sdk=github.com/wharfie/wharfie/sdk/go
+          cd sdk/go/example
+          packages() {
+            go list -deps -f '{{if not .Standard}}{{.ImportPath}}{{end}}' "$1" | LC_ALL=C sort
+          }
+          # These lists are complete, so there is no engine or other module in them.
+          packages ./compiler | tee /dev/stderr |
+            cmp - <(printf '%s\n' "$sdk" "$sdk/example/app" "$sdk/example/compiler")
+          packages ./handler | tee /dev/stderr |
+            cmp - <(printf '%s\n' "$sdk" "$sdk/example/activities" "$sdk/example/handler")
+          for program in compiler handler; do
+            go version -m "$HOME/wharfie-go-example/$program" | tee "$RUNNER_TEMP/$program.modules"
+            test "$(awk '$1 == "dep" {print $2}' "$RUNNER_TEMP/$program.modules")" = "$sdk"
+            readelf -d "$HOME/wharfie-go-example/$program" | grep -F 'There is no dynamic section'
+            go tool nm "$HOME/wharfie-go-example/$program" > "$RUNNER_TEMP/$program.symbols"
+          done
+          # Only the handler has the activities.
+          grep -F -m 3 "$sdk/example/activities." "$RUNNER_TEMP/handler.symbols"
+          grep -F -m 3 "$sdk/example/app." "$RUNNER_TEMP/compiler.symbols"
+          absent -F "$sdk/example/activities" "$RUNNER_TEMP/compiler.symbols"
+      - name: Build the guide's handler and ask it like a host
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          guide="$RUNNER_TEMP/guide"
+          bash -e -o pipefail "$guide/sh-1"
+          cp "$guide/text-1" ../greeter/go.mod
+          cp "$guide/go-1" ../greeter/main.go
+          bash -e -o pipefail "$guide/sh-2" | tee "$RUNNER_TEMP/greeter"
+          grep -F '"appId":"greeter"' "$RUNNER_TEMP/greeter"
+          # The guide quotes this reply.
+          reply='{"input":{"name":"Ada"},"processVersion":1}'
+          grep -F "$reply" "$RUNNER_TEMP/greeter"
+          grep -F "$reply" sdk/go/README.md
+          test -z "$(gofmt -l ../greeter/main.go)"
+          python3 -I - ../greeter/greeter <<'PYTHON'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          ids = {"revisionId": "wrv1_" + "a" * 43, "runId": "wfr_" + "b" * 43,
+                 "invocationId": "wfi_" + "c" * 43}
+          for name, want in (("Ada", "completed"), ("", "failed")):
+              start = json.dumps({
+                  "protocol": "wharfie.activity", "protocolVersion": 1, "type": "start", **ids,
+                  "attemptId": "wla_" + "d" * 43, "activityId": "greet", "fencingToken": "fence",
+                  "input": {"name": name}, "caller": {"metadata": {}},
+              }).encode()
+              rest = subprocess.run(
+                  [os.path.realpath(sys.argv[1])], input=len(start).to_bytes(4, "big") + start,
+                  env={"WHARFIE_NATIVE_MODE": "activity"}, stdout=subprocess.PIPE, timeout=10, check=True,
+              ).stdout
+              frames = []
+              while rest:
+                  end = 4 + int.from_bytes(rest[:4], "big")
+                  frames.append(json.loads(rest[4:end]))
+                  rest = rest[end:]
+              print(frames)
+              assert [frame["type"] for frame in frames] == ["log"] * bool(name) + [want]
+              if name:
+                  key = "/".join(["greeter", *ids.values()])
+                  assert frames[-1]["result"] == {"text": "Hello, Ada", "key": key}
+              else:
+                  assert frames[-1]["error"]["code"] == "bad-input"
+          PYTHON
+      - name: Run the SDK's tests and show that they can fail
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          bash -e -o pipefail "$RUNNER_TEMP/guide/sh-5" | tee "$RUNNER_TEMP/controls"
+          tail -n 1 "$RUNNER_TEMP/controls" >> "$GITHUB_STEP_SUMMARY"
+      - name: Look for data races
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          CGO_ENABLED: '1'
+        run: go -C sdk/go test -race ./...
+      # Last, so that style never hides a result. Either still fails the job.
+      - name: Vet and check the formatting
+        if: ${{ !cancelled() }}
+        run: |
+          go -C sdk/go vet ./...
+          go -C sdk/go/example vet ./...
+          gofmt -l -s sdk/go | tee "$RUNNER_TEMP/unformatted"
+          test ! -s "$RUNNER_TEMP/unformatted"
