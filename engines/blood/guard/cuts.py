@@ -9,9 +9,13 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from live import (EntryAudit, canonical, compose, config, evidence, frame, guard_image,
                   journal, launch, make_start, ordinary, require, sample, sha, trial)
-from processes import LaunchAudit, SETTING, guard_signals, until
+from processes import LaunchAudit, SETTING, guard_signals, thread_group, until
 from private_facts import attached_exit
 from contract import Violation
+
+
+# What a shutdown can send to every process of a service at once.
+SHUTDOWN = (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGUSR1, signal.SIGUSR2)
 
 
 def barrier(t):
@@ -29,11 +33,42 @@ def parked(t, cmd):
     t.observer.wait(lambda: cmd.proc.pid in t.observer.parked, until(), "expected-cut")
 
 
+def lost(cmd, sig):
+    code, out, err = cmd.finish(time.monotonic()+5)
+    require((code, out, err) == (-sig, b"ready\n", b""), "owner-loss")
+    require(not Path(f"/proc/{cmd.proc.pid}").exists(), "owner-reap")
+
+
 def killed(cmd):
     cmd.kill()
-    code, out, err = cmd.finish(time.monotonic()+5)
-    require((code, out, err) == (-9, b"ready\n", b""), "owner-loss")
-    require(not Path(f"/proc/{cmd.proc.pid}").exists(), "owner-reap")
+    lost(cmd, signal.SIGKILL)
+
+
+def broadcast(obs, guard, targets):
+    """Send each shutdown signal to every process listed for it.
+
+    Require its real delivery, then a further system call from the guard.
+    """
+    resume = obs.proceed
+    delivered, outlived = set(), set()
+
+    def deliver(task, sig):
+        if sig:
+            delivered.add((thread_group(task), sig))
+        elif task == guard:
+            require(task not in obs.exiting, "guard-survival")
+            outlived.update(delivered)
+        resume(task, sig)
+
+    obs.proceed = deliver
+    try:
+        for sig in SHUTDOWN:
+            expected = {(pid, sig) for pid, signals in targets.items() if sig in signals}
+            for pid, _ in expected:
+                os.kill(pid, sig)
+            obs.wait(lambda: expected <= outlived, until(), "signal-delivery")
+    finally:
+        obs.proceed = resume
 
 
 def finished(cmd, status, marker=False):
@@ -273,8 +308,8 @@ def completion(options, name):
         print(f"{name}: physical exit 0, EOF, reaped, retained={not live}, confirmation={not withheld}", flush=True)
 
 
-def watchdog(options, live, delayed=False):
-    name = "paused-send" if delayed else "live-watchdog" if live else "owner-stuck"
+def watchdog(options, name):
+    live, delayed = name in ("live-watchdog", "paused-send"), name == "paused-send"
     with trial(options, name) as (t, files):
         obs = t.observer
         start = make_start(t.ids, t.path)
@@ -292,7 +327,13 @@ def watchdog(options, live, delayed=False):
         pause = EntryAudit((1, *LaunchAudit.CREATE), delay) if delayed else None
         cmd, app = hold(t, start, audit=compose(files, guard_signals(obs), pause))
         child, = obs.helpers
-        if not live:
+        if name == "owner-signalled":
+            # TERM ends the owner. The leader and its helper ignore it.
+            everyone = (app.parent, cmd.proc.pid, app.pid, child.pid)
+            broadcast(obs, app.parent, {pid: SHUTDOWN if pid == app.parent else (signal.SIGTERM,)
+                                        for pid in everyone})
+            lost(cmd, signal.SIGTERM)
+        elif not live:
             killed(cmd)
         require({app.parent, app.pid, child.pid} <= obs.live, "held-at-start")
         result = obs.watchdog(cmd, app, child, lambda label, **values: print(label, values, flush=True))
@@ -360,4 +401,4 @@ if __name__ == "__main__":
     if len(sys.argv) == 2:
         controls(root)
     else:
-        watchdog(config(root), sys.argv[2] != "dead", sys.argv[2] == "paused")
+        watchdog(config(root), sys.argv[2])

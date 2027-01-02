@@ -1,5 +1,6 @@
 """Physical leg of the M1 process proof. No store, operator or synthetic history."""
 from contextlib import contextmanager
+import ctypes
 import fcntl
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ sys.path.insert(0, str(HERE))
 from verify import frame, make_start
 from contract import MIB, SCHEDULES, canonical, decoded, fingerprint, require, sha
 from oracle import wire_bytes
-from processes import EntryAudit, NoRequests, compose, sample
+from processes import EntryAudit, NoRequests, compose, libc, sample
 from schedules import Transcripts
 from trial import Trial, build
 from wire import pressure, variant
@@ -52,19 +53,27 @@ def trial(options, name):
             obs.close()
 
 
-HANDLED = {signal.SIGPIPE, signal.SIGTERM, signal.SIGCHLD}
+# Everything but KILL and STOP, with the two signals glibc keeps for itself.
+CATCHABLE = set(range(1, 65)) - {signal.SIGKILL, signal.SIGSTOP}
+# ptrace reports an exec with SIGTRAP, so the observer needs it unblocked.
+WITHHELD = CATCHABLE - {signal.SIGTRAP}
+# A language runtime may install its own handlers for these at startup.
+FAULTS = {signal.SIGILL, signal.SIGTRAP, signal.SIGBUS, signal.SIGFPE, signal.SIGSEGV}
 
 
 @contextmanager
 def signals_withheld():
-    """Start the next command with each handled signal blocked and ignored."""
+    """Start the next command with every signal it could inherit withheld."""
     child = EntryAudit.child
+    ignore = (ctypes.c_ulong * 4)(int(signal.SIG_IGN))  # handler, flags, restorer, mask
+    mask = ctypes.c_ulong(sum(1 << sig-1 for sig in WITHHELD))
 
     def start(audit):
-        # In the new process only, and after Popen has reset SIGPIPE.
-        for sig in HANDLED:
-            signal.signal(sig, signal.SIG_IGN)
-        signal.pthread_sigmask(signal.SIG_BLOCK, HANDLED)
+        # In the new process only, and after Popen has reset SIGPIPE. Raw
+        # rt_sigaction and rt_sigprocmask: libraries refuse 32 and 33.
+        if (any(libc.syscall(13, int(sig), ignore, None, 8) for sig in CATCHABLE)
+                or libc.syscall(14, int(signal.SIG_SETMASK), ctypes.byref(mask), None, 8)):
+            os._exit(124)
         child(audit)
 
     EntryAudit.child = start
@@ -75,11 +84,9 @@ def signals_withheld():
 
 
 def signal_state(pid):
-    """All blocked signals, and the handled ones that are ignored."""
+    """All blocked and all ignored signals."""
     state = dict(row.split(":", 1) for row in Path(f"/proc/{pid}/status").read_text().splitlines())
-    blocked, ignored = (int(state[key], 16) for key in ("SigBlk", "SigIgn"))
-    return ({n for n in range(1, 65) if blocked >> n-1 & 1},
-            {sig for sig in HANDLED if ignored >> sig-1 & 1})
+    return tuple({n for n in range(1, 65) if int(state[key], 16) >> n-1 & 1} for key in ("SigBlk", "SigIgn"))
 
 
 def guard_image(t, pid):
@@ -156,8 +163,8 @@ def launch(t, start, *, audit=None, offer=False, cuts=(), argv=()):
                 and obs.parents[app.parent] == owner.proc.pid and obs.release_info[app.pid] is grant
                 and grant.attempt == start["attemptId"] and grant.digest == sha(frame(body)),
                 "prepared-parent")
-        # Still at the exec stop. The guard ignores SIGPIPE and can inherit
-        # blocked or ignored signals; none of that may reach the handler.
+        # Still at the exec stop. The guard ignores several signals and can
+        # inherit more, blocked or ignored. None of that may reach the handler.
         require(signal_state(app.pid) == (set(), set()), "handler-signals")
 
     obs.check_start = fork
