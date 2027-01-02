@@ -258,12 +258,16 @@ impl App {
     }
 
     /// Serve the draft [`portable`] contract instead of the hosts that exist
-    /// today. Nothing else selects it, and [`App::run`] then refuses their
-    /// roles and frames. Don't pass the result to `wharfie_resident::run`.
+    /// today. Nothing else selects it, and [`App::run`] then refuses to map
+    /// arguments or run an activity directly for them. A workflow step looks
+    /// the same to both, so don't package the result for a Node host or pass
+    /// it to `wharfie_resident::run`.
     ///
     /// The handlers stay the same. The differences are on the outside:
     ///
-    /// - The roles are `cli`, `mapper` and `activity`.
+    /// - The roles are `cli`, `mapper` and `activity`. So the CLI's children
+    ///   inherit `WHARFIE_NATIVE_MODE` too. Remove it before you start another
+    ///   Wharfie program from the CLI, because today's programs refuse `cli`.
     /// - A mapper sends one framed reply. If it returns an error, the program
     ///   exits with status 2.
     /// - A number that a double would round is refused. Each input, result,

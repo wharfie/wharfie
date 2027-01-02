@@ -287,7 +287,8 @@ fn canonical_order(key: &str) -> (u32, Vec<u16>) {
 /// Write JSON in the portable contract's canonical form. Two values that mean
 /// the same JSON, such as `1` and `1.0`, have the same text. Object keys that
 /// are array indexes come first, in numeric order. The others follow in order
-/// of their UTF-16 code units.
+/// of their UTF-16 code units. This doesn't refuse what the contract does, such
+/// as `-0.0` or an integer beyond 2⁵³ − 1, so check other input first.
 pub fn canonical(value: &Value) -> String {
     match value {
         Value::Array(items) => {
