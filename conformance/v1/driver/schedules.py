@@ -10,11 +10,19 @@ import time
 from contract import (MANIFEST, VERIFICATION, WATCHDOG, Violation, canonical, decoded, frames,
                       integer, measured, packed, require, same, sha)
 from processes import (Command, FileHistory, FileInputs, LaunchAudit, accepted_bytes, buffers,
-                       int32, thread_group, until, wall)
+                       int32, opened, thread_group, until, wall)
 from private_facts import attached_exit, check_store, exit_record, file_key, pin_store
 from trial import HISTORY, NEGATIVE, contents, correlate, sync_dir
 
 OFFSETS = {"due-minus-one": -1, "due": 0, "due-plus-one": 1}
+
+
+def clock_step(delay):
+    """Most that two readings of the clock offset may differ, in nanoseconds.
+
+    This covers the sampling width and a 500 ppm slew over the whole delay.
+    """
+    return 2_000_000 + delay*500
 
 
 def due_bounds(due, first, last, delay):
@@ -25,7 +33,7 @@ def due_bounds(due, first, last, delay):
     end. Only the correlation of the two clocks is uncertain.
     """
     lo, hi = min(first[0], last[0]), max(first[1], last[1])
-    require(hi-lo <= 2_000_000+delay*500, "clock-step")
+    require(hi-lo <= clock_step(delay), "clock-step")
     # Subtract the Unix epoch offset before converting to milliseconds.
     return (due*1_000_000-hi)/1_000_000, (due*1_000_000-lo)/1_000_000
 
@@ -43,6 +51,24 @@ def dispatch(trial, delay, earliest_due, latest_due, invoked, ack, executed):
     else:
         require(invoked > latest_due, "takeover-after")
     require(executed >= latest_due and executed-invoked < delay, "original-dispatch")
+
+
+def invocation(trial, due, delay):
+    """Wall time at which to invoke a real takeover, and its margin, in ms.
+
+    `dispatch` uses the worst end of the clock interval. Even the largest
+    step that `due_bounds` accepts must leave this target on the right side.
+    """
+    margin = max(5, clock_step(delay)//1_000_000 + 1)
+    return (due - delay//2 if trial == "before" else due) + margin, margin
+
+
+def sleep_until(target, longest):
+    # A sleep follows the monotonic clock. The wall clock can run slower, so
+    # one sleep can end before the target.
+    while (remaining := target - wall()) > 0:
+        require(remaining <= longest, "wall-jump")
+        time.sleep(remaining / 1000)
 
 
 def decisions(trial, samples, due, *, deferred=False):
@@ -114,7 +140,7 @@ class Transcripts(FileInputs):
             self.scratch = os.open(f"/proc/{app.pid}/cwd", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
             require(os.path.samestat(app.scratch.lstat(), os.fstat(self.scratch)), "scratch-source")
         source = Path(f"/proc/{pid}/fd/{int32(args[0])}")
-        info = source.stat()
+        info = opened(source, os.stat)
         if not stat.S_ISREG(info.st_mode):
             return
         key = file_key(info)
@@ -260,7 +286,7 @@ class CaptureClock:
         t.note("schedule-bracket", captureReapedMs=lower, scheduled=scheduled,
                privateMs=self.read_ms, hitMs=self.hit_ms, inspectMs=public_ms,
                firstWaitingMs=visible, uncertaintyUs=(hi-lo)//1000+2001)
-        require(hi-lo <= 2_000_000+t.ids.delay*500, "clock-step")
+        require(hi-lo <= clock_step(t.ids.delay), "clock-step")
         require(worker.unix_ms <= lower <= scheduled <= visible, "schedule-bracket")
 
     def close(self):
@@ -308,8 +334,11 @@ def cleanup(t, transient, directory, end):
         def complete():
             require(wall() < t.history.timer["dueAtUnixMs"], "release-cleanup")
             # unlink is visible before the observer has necessarily consumed
-            # its return stop. Keep the same deadline through that stop.
-            return removed() and os.fstat(transient).st_nlink == 0 and not t.observer.io_stops
+            # its return stop. Keep the same deadline through that stop. An
+            # idle thread can wait in a read for as long as it likes.
+            obs = t.observer
+            return (removed() and os.fstat(transient).st_nlink == 0
+                    and obs.receiving.issuperset(obs.io_stops))
 
         t.observer.wait(complete, end, "release-cleanup")
     require(removed(), "scratch-cleanup")
@@ -421,11 +450,8 @@ def success(t, *, collect=False):
     t.inspect(before=before)
     t.mark("reinspect-owner")
     if not controlled:
-        target = due - t.ids.delay//2 + 5 if trial == "before" else due + 5
-        remaining = (target - wall()) / 1000
-        require(remaining <= t.ids.delay / 1000 + .01, "wall-jump")
-        if remaining > 0:
-            time.sleep(remaining)
+        target, margin = invocation(trial, due, t.ids.delay)
+        sleep_until(target, t.ids.delay + 2*margin)
         if trial == "after":
             require(wall() > due, "late-takeover")
             t.inspect()
@@ -441,7 +467,10 @@ def success(t, *, collect=False):
         cuts.append(t.cut("fire-committed", epoch + 1))
     worker = t.acquire(takeover=True, cuts=cuts, clock=now)
     if trial == "before":
-        require(target <= worker.unix_ms <= worker.receipt_ms <= due - t.ids.delay//4, "takeover-before")
+        # Not `target`: its margin is for a clock that steps back before the
+        # invocation. `dispatch` checks the order on the monotonic clock.
+        require(due - t.ids.delay//2 <= worker.unix_ms and worker.receipt_ms <= due - t.ids.delay//4,
+                "takeover-before")
     if trial == "after":
         require(worker.unix_ms > due, "takeover-after")
     dispatch_from = worker.begin

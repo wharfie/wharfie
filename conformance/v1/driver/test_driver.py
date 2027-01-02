@@ -4,6 +4,7 @@ from contextlib import redirect_stdout
 from copy import deepcopy
 import ctypes
 import errno
+import fcntl
 import io
 import os
 from pathlib import Path
@@ -15,13 +16,14 @@ import time
 import unittest
 from unittest.mock import patch
 
-from boundaries import admission, codec_inputs, inspect_stage, private_codec, race as admit_race
+from boundaries import (admission, codec_inputs, inspect_stage, private_codec, race as admit_race,
+                        root_exclusive)
 from contract import MANIFEST, TRIALS, Violation, canonical, identity, matrix, packed, sha
 from probes import (IDENTITY, consent_checks, corrupt, extra_rows, link_source, mutation, retained_link,
                     vector_trial)
-from processes import (Command, EntryAudit, EVENT_EXIT, EVENT_SECCOMP, LaunchAudit, MapperTimeout, Observer,
-                       RustChannel, SIGNAL_CALLS, combine, int32, pipe_end, signal_target, syscall_stop,
-                       unresolved, until)
+from processes import (ClosedDescriptor, Command, EntryAudit, EVENT_EXIT, EVENT_SECCOMP, GET_SYSCALL_INFO,
+                       GuardChannel, LaunchAudit, MapperTimeout, Observer, SIGNAL_CALLS, compose, int32,
+                       pipe_end, refused, signal_target, syscall_stop, unresolved, until)
 from recovery import delayed_reporter, fire_cut, guard, held, lost_delivery, preparation, stale_binding
 from roots import other_revision, race
 from run import EngineInventory, Inventory, peer, run_engine
@@ -139,6 +141,11 @@ class Judge(unittest.TestCase):
                           audit=EntryAudit(SIGNAL_CALLS, check))
             self.assertEqual(cmd.finish(), (0, b"", b""))
             self.assertEqual(calls, [(62, (cmd.proc.pid, signal.SIGCONT))])
+        # Audits that open the descriptor themselves would find no such file.
+        folder, high = os.open("/", os.O_RDONLY | os.O_DIRECTORY), 1 << 32
+        self.addCleanup(os.close, folder)
+        self.assertTrue(root_exclusive(os.fstat(folder), os.getpid(), (high | folder, high | fcntl.LOCK_EX)))
+        self.assertEqual(LaunchAudit(None).target(1, 1, (high | 5,)), "/proc/1/fd/5")
 
     def test_interrupted_observation_cannot_count_as_no_traffic(self):
         for audit, role in [(True, "audit"), (False, "writer")]:
@@ -202,6 +209,156 @@ class Judge(unittest.TestCase):
         with self.assertRaisesRegex(Violation, "^trace-after-loss$"):
             lost(exiting).event(pid, exiting)
 
+    def test_a_task_can_die_while_its_stop_is_read(self):
+        pid = 12345  # replay wait statuses only; no process control
+        entry = (EVENT_SECCOMP << 16) | (signal.SIGTRAP << 8) | 0x7f
+        returned = (signal.SIGTRAP | 0x80) << 8 | 0x7f
+        info = [0]*12
+        info[3] = 1
+
+        def vanished(dead):
+            obs = Observer(Path("handler"), None, None)
+
+            def check(*_):
+                obs.io_stops[pid] = lambda _: self.fail("this call never ran")
+                raise FileNotFoundError
+
+            obs.audited[pid] = EntryAudit((1,), check)
+            with patch("processes.syscall_stop", return_value=(3, info)), \
+                    patch("processes.left_stop", return_value=dead):
+                obs.event(pid, entry)
+            return obs
+
+        with self.assertRaises(FileNotFoundError):
+            vanished(False)  # the task is still there, so the judge is at fault
+        obs = vanished(True)
+        self.assertEqual((obs.live, obs.exiting, set(obs.io_stops)), ({pid}, {pid}, set()))
+        self.assertNotIn(pid, obs.exits)
+        obs.event(pid, signal.SIGKILL)
+        self.assertEqual(obs.exits[pid], -signal.SIGKILL)
+        with self.assertRaisesRegex(Violation, "^trace-after-loss$"):
+            vanished(True).event(pid, entry)  # it was not dead after all
+
+        # It can already wait at its exit event, where ptrace works again but
+        # there is no call to describe.
+        exiting = (EVENT_EXIT << 16) | (signal.SIGTRAP << 8) | 0x7f
+
+        def stopped_at(event):
+            def ptrace(request, _, size, target):
+                if request == GET_SYSCALL_INFO:
+                    target._obj[0] = 0xc000003e << 32
+                    return 24
+                target._obj[2] = event << 8 | signal.SIGTRAP  # siginfo_t si_code
+                return 0
+
+            obs = Observer(Path("handler"), None, None)
+            obs.audited[pid] = EntryAudit((1,), lambda *_: self.fail("unobserved call"))
+            with patch("processes.libc.ptrace", ptrace):
+                obs.event(pid, entry)
+            return obs
+
+        obs = stopped_at(EVENT_EXIT)
+        self.assertNotIn(pid, obs.exits)
+        with patch("processes.libc.ptrace", return_value=0):
+            obs.event(pid, exiting)
+        obs.event(pid, 0)
+        self.assertEqual(obs.exits[pid], 0)
+        with self.assertRaisesRegex(Violation, "^audit-entry-incomplete$"):
+            stopped_at(EVENT_SECCOMP)
+
+        # At a return stop only a read can do without its result.
+        for receiving in (True, False):
+            obs = Observer(Path("handler"), None, None)
+            obs.io_stops[pid] = lambda _: self.fail("unconfirmed result")
+            if receiving:
+                obs.receiving.add(pid)
+            with self.subTest(receiving=receiving), patch("processes.libc.ptrace", return_value=-1), \
+                    patch("processes.ctypes.get_errno", return_value=errno.ESRCH):
+                if not receiving:
+                    with self.assertRaisesRegex(Violation, "^writer-stop-lost$"):
+                        obs.event(pid, returned)
+                    continue
+                obs.event(pid, returned)
+                self.assertIn(pid, obs.live)
+                obs.event(pid, signal.SIGKILL)
+                self.assertFalse(obs.live or obs.io_stops or obs.receiving)
+
+        def unreadable(_):
+            raise OSError(errno.EIO, "task memory")
+
+        def returning(dead, writer=False):
+            obs = Observer(Path("handler"), None, None)
+            obs.io_stops[pid] = unreadable
+            obs.receiving.add(pid)
+            if writer:
+                obs.writers.add(pid)
+            with patch("processes.syscall_stop", return_value=(2, info)), \
+                    patch("processes.left_stop", return_value=dead):
+                obs.event(pid, returned)
+            return obs
+
+        self.assertEqual(returning(True).exiting, {pid})
+        for state in ((False,), (True, True)):  # still there, or owing us its own output
+            with self.subTest(state=state), self.assertRaises(OSError):
+                returning(*state)
+
+    def test_a_task_can_die_before_its_audited_call_is_resumed(self):
+        pid = 12345  # replay wait statuses only; no process control
+        entry = (EVENT_SECCOMP << 16) | (signal.SIGTRAP << 8) | 0x7f
+        exiting = (EVENT_EXIT << 16) | (signal.SIGTRAP << 8) | 0x7f
+        info = [0]*12
+        info[3] = 1
+        # It waits at its exit event, or dies between that check and our
+        # resume. Resuming it in the first case would lose the exit event.
+        for waiting in (True, False):
+            obs = Observer(Path("handler"), None, None)
+            obs.audited[pid] = EntryAudit((1,), lambda *_: lambda _: self.fail("this call never ran"))
+            with self.subTest(waiting=waiting), patch("processes.syscall_stop", return_value=(3, info)), \
+                    patch("processes.left_stop", return_value=waiting), \
+                    patch("processes.ctypes.get_errno", return_value=errno.ESRCH), \
+                    patch("processes.libc.ptrace", return_value=-1) as ptrace:
+                obs.event(pid, entry)
+                self.assertEqual(ptrace.call_count, int(not waiting))
+                self.assertEqual((obs.live, obs.exiting, obs.io_stops), ({pid}, {pid}, {}))
+            with patch("processes.libc.ptrace", return_value=0) as ptrace:
+                obs.event(pid, exiting)
+                self.assertEqual(ptrace.call_count, 1)  # its exit event is ours to resume
+            obs.event(pid, 0)
+            self.assertEqual((obs.exits, obs.live), ({pid: 0}, set()))
+
+    def test_only_the_kernel_can_dismiss_a_call_on_a_closed_descriptor(self):
+        # Arguments after the descriptor of write, ftruncate, fsync, fstat,
+        # sendfile, sendmsg and a relative openat.
+        script = ("import ctypes\n"
+                  "call = ctypes.CDLL(None, use_errno=True).syscall\n"
+                  "wide = lambda n: ctypes.c_long(n) if type(n) is int else n\n"
+                  "for number, *rest in [(1, b'x', 1), (77, 0), (74,), (5, None), (40, 0, None, 1),\n"
+                  "                      (46, None, 0), (257, b'x', 0)]:\n"
+                  "    result = call(wide(number), wide(900), *map(wide, rest))\n"
+                  "    assert (result, ctypes.get_errno()) == (-1, 9), number\n")
+        with peer(options) as cfg, fresh(cfg, "usage-01", "flag-order") as t:
+            launch = LaunchAudit(t.observer)
+            audit = compose(launch, t.observer.file_inputs, unresolved(t.root, rule="usage-resolution"))
+            cmd = Command(t.observer, [sys.executable, "-I", "-c", script], {}, audit=audit)
+            self.assertEqual(cmd.finish(), (0, b"", b""))
+            self.assertFalse(launch.mutating)
+            with self.assertRaises(ClosedDescriptor):  # a guard's fsync, which the script cannot make
+                launch.publishes(cmd, os.getpid(), 74, (900, 0, 0, 0, 0, 0))
+        refused(-errno.EBADF)
+        for result in (0, 3):  # a sibling opened it in between
+            with self.assertRaisesRegex(Violation, "^closed-descriptor$"):
+                refused(result)
+
+        def closed(*_):
+            raise ClosedDescriptor
+
+        audit = EntryAudit((1,), closed)
+        with patch("processes.left_stop", return_value=False):
+            self.assertIs(audit.check(1, 1, ()), refused)
+        # A dying task's empty table says nothing. Its call never runs.
+        with patch("processes.left_stop", return_value=True), self.assertRaises(ClosedDescriptor):
+            audit.check(1, 1, ())
+
     def test_running_consumes_every_report_queued_before_an_exit(self):
         pid = 12345  # replay wait statuses only; no process control
         obs = Observer(Path("handler"), None, None)
@@ -248,6 +405,42 @@ class Judge(unittest.TestCase):
             with self.subTest(fault=fault), peer(options, fault) as cfg:
                 with self.assertRaisesRegex(Violation, f"^{rule}$"):
                     run(cfg)
+
+    def test_pipe_input_written_before_the_exec_is_recorded_once(self):
+        def run(cfg):
+            with fresh(cfg, "timer-replay-01", "due") as t:
+                t.admit()
+                worker = t.acquire(cuts=[t.cut("wait-committed", 2, t.ids.attempt(0))])
+                t.hit(worker)
+                (name, data), = t.observer.host_pipes.items()
+                self.assertEqual(t.observer.prefilled[name], 0)
+                self.assertEqual(len(data), 4+int.from_bytes(data[:4]))
+                waiting(t, worker.epoch)
+                worker.resume()
+                t.drain(worker)
+
+        with peer(options, "pipe-prefilled") as cfg:
+            run(cfg)
+        with peer(options, "pipe-precopied") as cfg, self.assertRaisesRegex(Violation, "^channel-write$"):
+            run(cfg)
+
+        # The exec stop can also come between a write's entry and its return.
+        pid, start = os.getpid(), b"start"
+        source = ctypes.create_string_buffer(start)
+        for recorded in (True, False):
+            obs, gate = Observer(Path("handler"), None, None), GuardChannel(None, pid, None)
+            outlet, inlet = os.pipe()
+            with self.subTest(recorded=recorded), os.fdopen(outlet, "rb"), os.fdopen(inlet, "wb"):
+                if recorded:
+                    returned = gate.feed(os.readlink(f"/proc/self/fd/{outlet}"), pid, 1,
+                                         (inlet, ctypes.addressof(source), len(start)))
+                os.write(inlet, start)
+                obs.adopt(outlet, gate.fed)
+                if recorded:
+                    returned(len(start))
+                obs.host_bytes(outlet, start, "host-reply")
+                with self.assertRaisesRegex(Violation, "^host-reply$"):
+                    obs.host_bytes(outlet, start+start, "host-reply")
 
     def test_judge_cannot_reap_for_the_guard(self):
         with peer(options, "orphan-helper") as cfg, tempfile.TemporaryDirectory() as directory:
@@ -651,17 +844,32 @@ class Judge(unittest.TestCase):
             self.assertFalse(audit.mutating)
         with tempfile.TemporaryDirectory() as root:
             worker.root, audit.members = root, None
-            for name in ("peer", "blood.sqlite3", "portable-rust/ledger", "portable-rust/ledger-journal"):
+            for name in ("peer", "blood.sqlite3", "portable-rust/ledger", "portable-rust/ledger-journal",
+                         "portable-rust/binding"):
                 path = Path(root) / name
                 path.parent.mkdir(exist_ok=True)
                 with self.subTest(name=name), path.open("wb") as store, \
                         self.assertRaisesRegex(Violation, "^guard-publication$"):
                     audit.observe(pid, 74, (store.fileno(),))
 
+            def rename(*names):
+                paths = [ctypes.create_string_buffer(os.fsencode(os.path.join(root, name))) for name in names]
+                return audit.observe(pid, 82, [ctypes.addressof(path) for path in paths])
+
+            # Replacing the directory replaces the store inside it.
+            with self.assertRaisesRegex(Violation, "^guard-publication$"):
+                rename("staged", "portable-rust")
+            rename("staged", "portable-rust/attempts/evidence")(0)
+
     def test_acquisition_commits_before_its_line(self):
         # The worker finishes the commit at once after writing its line, so
         # only a read before that write can see what was durable.
         with peer(options, "early-receipt") as cfg, \
+                self.assertRaisesRegex(Violation, "^acquisition-commit$"), \
+                fresh(cfg, "guard-01", "owner-finish") as t:
+            held(t)
+        # A correct line that the audit never stopped has no order either.
+        with peer(options) as cfg, patch.object(LaunchAudit, "acquiring", return_value=False), \
                 self.assertRaisesRegex(Violation, "^acquisition-commit$"), \
                 fresh(cfg, "guard-01", "owner-finish") as t:
             held(t)
@@ -778,41 +986,37 @@ class Judge(unittest.TestCase):
             self.assertEqual(obs.exits[owner], -signal.SIGKILL)
             self.assertFalse(obs.io_stops)
 
-    def test_only_an_unanswered_plain_receive_can_lose_its_return_stop(self):
+    def test_only_a_read_can_lose_its_return_stop(self):
         with peer(options, "socket-plain") as cfg:
             with fresh(cfg, "lost-start-01", "after-entry", name="lost-start") as t:
                 worker, app = held(t)
                 obs, pid = t.observer, worker.proc.pid
-                obs.wait(lambda: isinstance(obs.io_stops.get(pid), RustChannel.HeaderReply), until())
-                pending = obs.io_stops[pid]
-                self.assertTrue(pending.optional_on_kill())
+                obs.wait(lambda: pid in obs.receiving, until())
+                self.assertIn(pid, obs.io_stops)
                 t.kill(worker)
-                self.assertNotIn(pid, obs.io_stops)
+                self.assertFalse(obs.io_stops or obs.receiving)
+                # Its death credits neither the reply nor any byte.
+                gate = obs.launchers[pid].channels[app.parent]
+                self.assertEqual((gate.permissions, gate.header_ack), (1, False))
                 os.killpg(app.group, signal.SIGKILL)
                 obs.wait(lambda: not obs.live, time.monotonic()+5, "guard-watchdog")
                 obs.stopped(app, -signal.SIGKILL)
                 t.inspect(killed=True)
 
-            # Replay the terminal wait without a return stop. A write,
-            # a second audit, or a reply already underway stays unproved.
-            def replay(callback, status=signal.SIGKILL):
+            # Replay the terminal wait without a return stop. A thread that
+            # dies in its process's exit_group reports that exit code.
+            def replay(status, receiving):
                 with fresh(cfg, "lost-start-01", "after-entry", name="lost-start") as trial:
-                    trial.observer.io_stops[pid] = callback
+                    trial.observer.io_stops[pid] = lambda _: self.fail("missing result")
+                    if receiving:
+                        trial.observer.receiving.add(pid)
                     trial.observer.event(pid, status)
 
-            def write(size):
-                self.fail("missing write result")
-
-            replay(pending)
-            for callback in (write, combine([pending, write])):
-                with self.assertRaisesRegex(Violation, "^io-exit-missing$"):
-                    replay(callback)
-            with self.assertRaisesRegex(Violation, "^io-exit-missing$"):
-                replay(pending, 0)
-            for owner, name, value in [(pending.gate, "header_sent", True), (worker, "control", object())]:
-                with self.subTest(name=name), patch.object(owner, name, value), \
-                        self.assertRaisesRegex(Violation, "^io-exit-missing$"):
-                    replay(pending)
+            for status in (signal.SIGKILL, 0):
+                with self.subTest(status=status):
+                    replay(status, True)
+                    with self.assertRaisesRegex(Violation, "^io-exit-missing$"):
+                        replay(status, False)
 
     def test_blood_sealed_start_waits_for_the_control_pipe(self):
         for fault in ("blood-plain", "blood-observed"):
@@ -989,7 +1193,10 @@ class Judge(unittest.TestCase):
         for name in ("effect-request", "effect-request-failed"):
             # Rust's socket and Blood's pipes stay open to the worker during
             # the audit. Neither is an external destination.
-            for channel in ("none", "socket-launch", "blood-plain"):
+            # `taken-name` makes an exclusive create that fails, hence no file.
+            for channel in ("none", "socket-launch", "blood-plain", "taken-name"):
+                if channel == "taken-name" and name != "effect-request":
+                    continue
                 with self.subTest(name=name, channel=channel), tempfile.TemporaryDirectory() as directory, \
                         peer(options, channel, combined=channel == "blood-plain") as cfg:
                     ordinary = variant(cfg, Path(directory), name)

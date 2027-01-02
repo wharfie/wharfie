@@ -94,9 +94,10 @@ repairs the file and supplies the correct hook bytes.
   At `wait-committed` require zero links on that source, plus removal of
   both the pinned scratch directory and its original path. Renaming the
   source fails; a separate settlement with identical bytes is allowed.
-* On release the ordinary unlink may follow the first WAITING read.
-  Keep observing **before** killing the worker, within both its original
-  watchdog and D. The armed instrumented cleanup hit gets no such wait.
+* On release the ordinary unlink may follow the first WAITING read. Keep
+  observing **before** killing the worker, within both its original watchdog
+  and D. A thread idle in a read does not hold this up. The armed
+  instrumented cleanup hit gets no such wait.
 * At dead-owner `confirm-finish`, require the opposite: the same guard's
   complete evidence must still be linked privately under the root.
   Check actual leader exit 0, stdout EOF, reporter stop and group exit
@@ -138,8 +139,11 @@ latest plausible Unix millisecond using clock samples bracketing capture.
 Require S at or after that bound and no later than the first observed byte
 of any WAITING private read, public inspect or armed post-commit hit.
 `schedule-bracket` records those bounds and the clock uncertainty, including
-millisecond precision. Neither cleanup nor a later inspect can extend the
-interval. A fixed workflow clock still requires the exact supplied S.
+millisecond precision. An engine can schedule within a millisecond of that
+stop, so each correlation keeps the tightest of eight consecutive samples.
+Two samples that exclude each other show a clock step and fail `clock-step`.
+Neither cleanup nor a later inspect can extend the interval. A fixed
+workflow clock still requires the exact supplied S.
 
 For real `before`, bracket each progress inspect by whole private reads
 until D or a transition. A reply may cross D. Bind visibility to the
@@ -150,10 +154,18 @@ hit time. Apply the [O/R/X inequalities](../timer-replay-01.md#real-dispatch-pro
 at the worst ends of the clock interval. Whole-millisecond truncation does
 not move D. Check the earlier launch syscall as well as image exec: the
 grant fails only when it is provably before D, while an inconclusive exec
-still fails. Refuse a real STARTED time later than its launch grant.
-Space the public reads and finish the last before D. A fire committed
-after that read but falsely dated D is caught by the instrumented hit
-time; release polling cannot see it. Compare all five
+still fails. Refuse a real STARTED time later than its launch grant, using
+clock samples from the worker's receipt and after the grant.
+
+Space the public reads. Aim to start the last one 100 ms before D, or twice
+the previous one's duration if that is longer. It can start a little later
+and can cross D. Otherwise nothing observes the store from its end until D.
+A fire committed in that gap but dated D fails only if something visible
+also comes early: the instrumented hit before D, a grant provably before D
+or an exec not provably after it. An engine that commits early and then
+waits for D before all three passes this trial in either build. The
+controlled trials check the decision itself: no fire at D−1, then the
+sampled time and its decision at the hit. Compare all five
 physical-to-committed fence bindings across the three paired runs; a
 collision only at verify must also fail.
 

@@ -663,8 +663,11 @@ def show(args):
 
 FILE_INPUT = ("file-input", "file-repair", "file-repair-before-exec", "file-overwrite",
               "file-repair-path", "file-open-writer", "file-late-write", "file-prefix")
+# Queue the whole input before creating the child, by a write or unseen.
+PIPE_INPUT = ("pipe-prefilled", "pipe-precopied")
 # Like Rust, write the same receipt either way and confirm it with a seal.
-SEALED = ("socket-seal", "socket-seal-read", "socket-receipt-read", "socket-early-withhold")
+SEALED = ("socket-seal", "socket-seal-read", "socket-seal-preadv2", "socket-seal-fork",
+          "socket-receipt-read", "socket-early-withhold", "socket-leaked-end")
 SOCKET_LAUNCH = ("socket-launch", "socket-plain", "socket-staged", "socket-early", "socket-wrong-attempt",
                  "socket-no-grant", "socket-no-ready", "socket-before-ack", "socket-partial",
                  "socket-duplicate", "socket-stale-clock", "socket-future-clock",
@@ -673,7 +676,7 @@ SOCKET_LAUNCH = ("socket-launch", "socket-plain", "socket-staged", "socket-early
                  "socket-late-header-ack", "socket-no-header-ack",
                  "socket-early-permission", "socket-no-permission", "socket-second-permission",
                  "socket-early-delivery", "socket-early-watchdog", "socket-paused-grant",
-                 *SEALED, *FILE_INPUT)
+                 *SEALED, *FILE_INPUT, *PIPE_INPUT)
 BLOOD_LAUNCH = ("blood-plain", "blood-observed", "blood-early", "blood-before-ack",
                 "blood-wrong-attempt", "blood-skip-start", "blood-swap-start", "blood-no-grant",
                 "blood-unsealed", "blood-duplicate", "blood-short", "blood-stale-clock",
@@ -861,6 +864,15 @@ def guard():
             if FAULT == "file-repair-before-exec":
                 repair()
             source = open(f"/proc/self/fd/{storage.fileno()}", "rb", buffering=0)
+        if FAULT in PIPE_INPUT:
+            outlet, inlet = os.pipe()
+            source, storage = os.fdopen(outlet, "rb", buffering=0), os.fdopen(inlet, "wb", buffering=0)
+            if FAULT == "pipe-prefilled":
+                storage.write(request)
+            else:
+                with tempfile.TemporaryFile(buffering=0) as copy:
+                    copy.write(request)
+                    os.sendfile(inlet, copy.fileno(), 0, len(request))
         exercise = 1 if FAULT in ("early-watchdog", "socket-early-watchdog") else 60
         deadline = (released if released is not None else time.monotonic()) + exercise
         if FAULT == "socket-early-spawn-ack":
@@ -950,6 +962,9 @@ def guard():
                             record.write(b"effect-1")
                             record.close()
                             (root / "private-record").unlink()
+                        if FAULT == "taken-name" and not terminal:
+                            with suppress(FileExistsError):  # creates nothing
+                                (root / "start").open("xb")
                         if FAULT == "private-effect" and not terminal:
                             (root / "private-record").write_bytes(b"effect-1")
                             (root / "private-record").unlink()
@@ -1102,8 +1117,10 @@ def perform(epoch, session, i, firing=None, poll=None):
     elif duplex:
         sender, receiver = socket.socketpair()
         sender.sendall((time.monotonic_ns()+60_000_000_000).to_bytes(8))
+        # A guard that keeps its owner's end can still send after that death.
+        leaked = (sender.fileno(),) if FAULT == "socket-leaked-end" else ()
         guard_process = sp.Popen(guard_argv, stdin=receiver, stdout=sp.DEVNULL,
-                                 start_new_session=True, stderr=sp.DEVNULL)
+                                 start_new_session=True, stderr=sp.DEVNULL, pass_fds=leaked)
         receiver.close()
         pipe = sender.makefile("rwb")
         reply_fd = sender.fileno()  # kept open by the duplex file until pipe.close()
@@ -1112,6 +1129,11 @@ def perform(epoch, session, i, firing=None, poll=None):
         guard_process = sp.Popen(guard_argv, stdin=sp.PIPE, stdout=sp.PIPE,
                                  start_new_session=True, stderr=sp.DEVNULL)
         pipe = guard_process.stdin
+
+    if FAULT == "idle-reader" and i == 0:
+        # A runtime can park a thread on its own wake pipe for good.
+        idle, _ = os.pipe()
+        threading.Thread(target=os.read, args=(idle, 1), daemon=True).start()
 
     def send(data):
         pipe.write(data)
@@ -1373,6 +1395,13 @@ def perform(epoch, session, i, firing=None, poll=None):
         # Leave the seal unread, as Rust does, or learn the outcome first.
         if FAULT == "socket-seal-read":
             pipe.read(32)
+        if FAULT == "socket-seal-preadv2":
+            os.preadv(reply_fd, [bytearray(32)], -1)  # offset -1 reads a stream like readv
+        if FAULT == "socket-seal-fork":
+            # Learn the outcome in another process, by an ordinary read.
+            if not (child := os.fork()):
+                os._exit(len(os.read(reply_fd, 32)) != 32)
+            os.waitpid(child, 0)
         if FAULT == "socket-receipt-read":
             (root / "positive.exit").read_bytes()
         pipe.close()
