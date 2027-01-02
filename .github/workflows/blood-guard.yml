@@ -87,8 +87,8 @@ jobs:
           cp ../observe/direct.blood ../lib/direct.blood
           build probe
           echo "::notice title=Consumer SHA-256::plain=$(sha256sum "$root/plain" | cut -d' ' -f1) probe=$(sha256sum "$root/probe" | cut -d' ' -f1)"
-          for fault in wait signal interrupt interrupt-hold suffix cutoff transfer setup setup-error open-attempt mkdir-scratch open-scratch join \
-              late-join wait+late-join late-group interrupt-hold+reserve adopted mask sigpipe sigterm sigchld status allowance names modes follow; do
+          for fault in wait signal interrupt interrupt-hold suffix cutoff transfer setup setup-error open-attempt mkdir-scratch open-scratch join exec \
+              late-join wait+late-join late-group interrupt-hold+reserve adopted mask sigpipe sigterm sigchld status allowance exec+return names modes follow; do
             cp -R "$root/guard" "$root/$fault-build"
             cd "$root/$fault-build/probe"
             for part in ${fault//+/ }; do

@@ -126,9 +126,11 @@ def refused(t, start, delay, signals):
         if number == 81 and delay == "refill" and release.guard and obs.parents.get(pid) == release.guard:
             require(args[0] == 11, "child-scratch-fd")
             return False  # fchdir(SCRATCH), after fork and before the child's fresh()
+        if number == 322 and delay == "exec" and obs.parents.get(pid) == release.guard:
+            return False  # execveat, after fresh() and the last check
         if pid != release.guard:
             return
-        if delay == "refill" and number == 1 and args[0] not in (9, 10):
+        if delay in ("refill", "exec") and number == 1 and args[0] not in (9, 10):
             require(args[2] == len(host) and sample(pid, args[1], len(host)) == host
                     and os.readlink(f"/proc/{pid}/fd/{args[0]}").startswith("pipe:"), "pre-exec-write")
             return lambda rc: writes.append(rc)
@@ -149,7 +151,7 @@ def refused(t, start, delay, signals):
             return lambda rc: signals.append((target, args[1], when, rc))
 
     cmd = Command(obs, [t.stage/"engine", "bound"], {**t.env, SETTING: str(t.witness)},
-                  data=canonical(start), audit=compose(barrier(t), release, EntryAudit((0, 1, 62, 81), audit)))
+                  data=canonical(start), audit=compose(barrier(t), release, EntryAudit((0, 1, 62, 81, 322), audit)))
     cmd.on_receipt = lambda c: require(c.out.startswith(b"ready\n"), "refusal-ack")
     cmd.release, cmd.reads, cmd.writes = release, reads, writes
     parked(t, cmd)
@@ -202,13 +204,14 @@ def before_exec(options, action):
             if action == "late":
                 obs.wait(lambda: cmd.release.accepted, until(), "late-grant")
                 obs.unpark(guard)
-            if action == "refill":
+            if action in ("refill", "exec"):
                 host = frame(canonical(start))
                 obs.wait(lambda: cmd.writes and any(obs.parents.get(p) == guard for p in obs.parked),
                          until(), "child-scratch-stop")
                 leader, = [p for p, parent in obs.parents.items() if parent == guard]
                 require(leader in obs.parked and os.getpgid(leader) == leader and cmd.writes == [len(host)]
-                        and path.samefile(f"/proc/{leader}/fd/11") and not any(path.iterdir()),
+                        and path.samefile(f"/proc/{leader}/{'cwd' if action == 'exec' else 'fd/11'}")
+                        and not any(path.iterdir()),
                         "postfork-scratch")
                 original = disturb(path, "dirty")
                 obs.unpark(leader)
@@ -217,15 +220,15 @@ def before_exec(options, action):
             require(cmd.release.accepted and code == 10 and out.startswith(b"ready\n+")
                     and not err and obs.execs == [cmd.proc.pid, guard] and not obs.apps and not obs.adopted
                     and not any(p.stat().st_size for p in t.witness.iterdir()), "no-initializer")
-            if action == "refill":
+            if action in ("refill", "exec"):
                 facts = evidence(f.fileno(), host, len(host))
                 require(obs.exits[guard] == 0 and obs.exits[leader] == 121 and not Path(f"/proc/{leader}").exists()
                         and facts["pid"] == leader and facts["status"] == 121 << 8 and facts["empty"]
                         and facts["groupExited"] and facts["stdoutEnded"] and not facts["eligible"]
                         and not facts["cleaned"] and os.path.samefile(f.fileno(), source)
                         and original == disturb(path, None), "child-refusal-retention")
-                print("refilled scratch after fork: child exit 121, no exec, foreign file and frames intact",
-                      flush=True)
+                print(f"scratch filled before {'a failed exec' if action == 'exec' else 'the child check'}: "
+                      "child exit 121, no exec, foreign file and frames intact", flush=True)
             elif action.startswith("setup"):
                 leader, = [p for p, parent in obs.parents.items() if parent == guard]
                 direct, group = signals
@@ -708,6 +711,7 @@ if __name__ == "__main__":
         before_claim(regular, action)
         before_exec(regular, action)
     before_exec(regular, "refill")
+    before_exec(config(root, "exec"), "exec")
     before_exec(regular, "wide")
     for action in ["setup", "setup-error"]:
         before_exec(config(root, action), action)

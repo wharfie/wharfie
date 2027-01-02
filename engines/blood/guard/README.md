@@ -237,7 +237,7 @@ or private transcripts are checked in or uploaded.
 | [verify.py](verify.py) | Compare the returned terminal and all three digests. Reject malformed anchors, noncanonical starts, mismatched terminal attempts and missing exit facts before classifying foreign starts. Check failure shapes, exact log and raw limits. |
 | [live.py](live.py) | Locked external [handler](../../../conformance/v1/driver/witness.go), capture, verify, large start, all 21 linked variants on both builds, including pressure, one-write request pairs and no effects. |
 | [cuts.py](cuts.py) | Preclaim abort and replacement, sealed launch, death at delivery cuts, real capture arm ignored vs consumed, nested scratch cleanup, withheld exit and three real 60 s watchdogs (live, dead, delayed send and fork). |
-| [boundaries.py](boundaries.py) | Queued and late grants, empty pipe at expiry, over-wide bracket, scratch refill between fork and exec, setup under umask `0777`, substitutions through removal, incomplete join, failed group setup, interrupted escalation and evidence retention. [Scratch handlers](fixtures/scratch.go) exit 121 after writing, or leave raw names, inaccessible directories and outside links. |
+| [boundaries.py](boundaries.py) | Queued and late grants, empty pipe at expiry, over-wide bracket, scratch refill between fork and exec or before an exec that returns, setup under umask `0777`, substitutions through removal, incomplete join, failed group setup, interrupted escalation and evidence retention. [Scratch handlers](fixtures/scratch.go) exit 121 after writing, or leave raw names, inaccessible directories and outside links. |
 | [limits.py](limits.py) | Held-open request alone, terminal hang, blocked start, header write during a parked read, five full-size logs and raw exhaustion, one byte short and exact fit. [Additional senders](fixtures/control.go) are separate from the driver witness. |
 | [reaping.py](reaping.py) | Delayed terminal read and zero exit, queued suffix past shutdown, late waits, missing EOF, changed evidence, guard death, pending helper with live and dead owner. For [129 live helpers](fixtures/children.c), independently time the guard's first `waitid` return showing leader exit through `ECHILD` and group disappearance within five seconds, including a held first exit. |
 | [missing.py](missing.py) | Take away one guard per disposable build. Each corresponding control must object, for its stated reason: late joins and group probes, the reserved second, adoption on abort, handler signals, the owner's `SIGCHLD` reset, exec evidence in both directions, raw names, restored modes and no-follow pins. |
@@ -253,7 +253,7 @@ receipt with the opposite confirmation expectation and require
 trace both token endpoints and require zero handler execs. [Fault copies](fixtures/faults.py)
 change one exercise at a time: a shorter preparation or primary owner wait,
 a delayed read observation, or real invalid syscall arguments during
-directory setup, group setup, shutdown or owner join. An interrupted
+directory setup, group setup, exec, shutdown or owner join. An interrupted
 `waitid` after TERM must leave time to retry the non-consuming wait
 before group KILL and the first consuming wait. If every peek after TERM is
 interrupted, require the direct KILL and `ECHILD` within the reserved final

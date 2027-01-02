@@ -24,6 +24,7 @@ MISSING = {
     "sigterm": ("child.blood", "Os.disposition(15, 0) != 0 || ", ""),
     "sigchld": ("owner.blood", " Os.disposition(17, 0) != 0 ||", ""),
     "status": ("child.blood", "Os.seek(IMAGE, 0, 1) == ENTERED", "r.status != 121 * 256"),
+    "return": ("child.blood", "    let _ = Os.seek(IMAGE, 0, 0)\n", ""),
     "allowance": ("child.blood", "Os.seek(IMAGE, 0, 1) == ENTERED", "pid > 0"),
     "names": ("linux.c", "    size_t size = strlen(item->d_name) + 1;",
               "    for (const char *c = item->d_name; *c; c++) if (*c & 0x80) return -EILSEQ;\n"
@@ -97,6 +98,9 @@ elif fault == "transfer":
     # clocks, headers, deadlines and exit checks unchanged.
     read = "let n = Os.read(fd, mut buf)"
     replace(lib / "supervise.blood", read, read + "\n    if n > 4 { let _ = Os.sleep_us(400000) }")
+elif fault == "exec":
+    # A real EINVAL from execveat after every check in the child has passed.
+    replace(lib / "child.blood", "options.setting, 4096)", "options.setting, 1)")
 elif fault in ("setup", "setup-error"):
     target = lib / "child.blood"
     # Make both sides' group setup fail (EINVAL). Keep the child alive long

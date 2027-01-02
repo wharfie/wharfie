@@ -17,7 +17,7 @@ def objects(build, rule, control, *args, handler="handler"):
             raise
     else:
         raise Violation(f"{build}: passed without its guard")
-    print(f"{build}: {control.__name__} {' '.join(map(str, args))} objects, {rule}", flush=True)
+    print(f"{build}:", control.__name__, *args, f"objects, {rule}", flush=True)
 
 
 if __name__ == "__main__":
@@ -32,6 +32,7 @@ if __name__ == "__main__":
     objects("sigchld", "prepared-signals", restrictive_setup, False)
     objects("status", "caller-exit: 9 expected 10", reserved_exit, handler="exit-121")
     objects("allowance", "child-refusal-retention", before_exec, "refill")
+    objects("exec+return", "child-refusal-retention", before_exec, "exec")
     for build in ["names", "modes"]:
         objects(build, "caller-exit: 9 expected 0", residue, handler="residue")
     objects("follow", "outside-mode", residue, True, handler="residue")
