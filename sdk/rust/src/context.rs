@@ -657,6 +657,10 @@ mod tests {
 
     /// Run a handler in an attempt without a host, and return its raw frames.
     fn attempt(handler: impl FnOnce(&Context) -> Outcome) -> Vec<Vec<u8>> {
+        attempt_as(false, handler)
+    }
+
+    fn attempt_as(portable: bool, handler: impl FnOnce(&Context) -> Outcome) -> Vec<Vec<u8>> {
         let (mut reader, writer) = io::pipe().unwrap();
         let sent = thread::spawn(move || {
             let mut bytes = Vec::new();
@@ -674,7 +678,7 @@ mod tests {
         };
         let output = File::from(OwnedFd::from(writer));
         let controls = wire::Controls::silent();
-        let ctx = Context::new(invocation, Map::new(), controls, output, false, false);
+        let ctx = Context::new(invocation, Map::new(), controls, output, false, portable);
         let outcome = handler(&ctx);
         ctx.finish(outcome).unwrap();
 
@@ -738,6 +742,31 @@ mod tests {
         });
         assert_eq!(frames.len(), 1);
         assert_eq!(json::decode(&frames[0]).unwrap()["type"], "completed");
+    }
+
+    #[test]
+    fn only_a_portable_attempt_stops_at_64_levels() {
+        let nested = |depth: usize| (1..depth).fold(json!({}), |value, _| json!({"a": value}));
+        let kind = |frame: &Vec<u8>| json::decode(frame).unwrap()["type"].clone();
+        for (portable, depth, fits) in [(true, 64, true), (true, 65, false), (false, 65, true)] {
+            let mut frames = attempt_as(portable, |ctx| {
+                let value = nested(depth);
+                assert_eq!(ctx.result_fits(&value), fits);
+                assert_eq!(ctx.log(LogLevel::Info, "", &value).is_ok(), fits);
+                Outcome::completed(value).unwrap()
+            });
+            frames.extend(attempt_as(portable, |_| {
+                let mut error = ActivityError::new("nested", "Too deep.");
+                error.details = serde_json::from_value(nested(depth)).unwrap();
+                Outcome::Failed(error)
+            }));
+            let sent: Vec<_> = frames.iter().map(kind).collect();
+            if fits {
+                assert_eq!(sent, ["log", "completed", "failed"]);
+            } else {
+                assert_eq!(sent, ["protocol-failed", "protocol-failed"]);
+            }
+        }
     }
 
     #[test]

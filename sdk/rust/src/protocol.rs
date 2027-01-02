@@ -319,3 +319,46 @@ pub(crate) fn run(
     };
     ctx.finish(outcome).map(|()| ExitCode::SUCCESS)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn accepts(frame: &Value, portable: bool) -> bool {
+        start(frame.to_string().as_bytes(), portable).is_some()
+    }
+
+    #[test]
+    fn only_a_portable_start_needs_the_exact_ids_and_limits() {
+        let digest = "A".repeat(43);
+        let valid = json!({
+            "protocol": PROTOCOL,
+            "protocolVersion": 1,
+            "type": "start",
+            "revisionId": format!("wrv1_{digest}"),
+            "activityId": "go",
+            "runId": format!("wfr_{digest}"),
+            "invocationId": format!("wfi_{digest}"),
+            "attemptId": format!("wla_{digest}"),
+            "fencingToken": "fence",
+            "input": null,
+            "caller": {"metadata": {}},
+        });
+        assert!(accepts(&valid, true));
+        let nested = (0..65).fold(json!(0), |value, _| json!([value]));
+        for (field, value) in [
+            ("runId", json!("run-1")),
+            ("invocationId", json!("manual")),
+            ("attemptId", json!("attempt-1")),
+            // The last character has bits that no digest sets.
+            ("runId", json!(format!("wfr_{}B", "A".repeat(42)))),
+            ("caller", json!({"metadata": {"key": 1}})),
+            ("input", nested),
+        ] {
+            let mut frame = valid.clone();
+            frame[field] = value;
+            assert!(!accepts(&frame, true), "{field}");
+            assert!(accepts(&frame, false), "{field}");
+        }
+    }
+}
