@@ -412,16 +412,19 @@ def guard_deadline(peer):
 
 
 def failure(change, original, timer):
-    """Record exactly the interrupted prefix, including successful earlier verifier calls."""
+    """Record exactly the interrupted prefix, or just the calls of a replaced verifier."""
     order, actions = deepcopy(original["order"]), original["actions"].copy()
     if original["case"] == "lost-start-01":
+        # run.py:283 empties the log and the actions. The clock keeps running.
+        ms = order[-1]["ms"] + 1
+        order, actions = [], []
         for name in ("matching-proof", "foreign-proof", "fence-proof"):
-            for _ in range(2):
-                order.append(dict(action="checkpoint", ms=len(order), head=4, entries=1, epoch=4))
+            for _ in range(2):  # schedules.py:628 and 647
+                order.append(dict(action="checkpoint", ms=ms, head=4, entries=1, epoch=4))
             if timer["verification"][name]["mutant"] == change:
                 break
             actions.append(name)
-            order.append(dict(action=name, ms=len(order), assertion=timer["verification"][name]["assertion"]))
+            order.append(dict(action=name, ms=ms, assertion=timer["verification"][name]["assertion"]))
     else:
         end = {"duplicate-entry": "decisions", "reset-timer": "takeover", "reset-dispatch": "dispatch-bracket",
                "session-drift": "inspect-wait", "forged-replay": "start-discard",
@@ -462,6 +465,21 @@ def peers(f):
         rows.append(row)
         return row
 
+    def verifiers(valid, origin):
+        """run.py:269-299. No new descriptor, and no paired runs of their own."""
+        for name in ("accept-all", "reject-all", "attempt-id-only"):
+            script, _ = f.identify("rust", "test", "ordinary", 2000, name)
+            record = deepcopy(valid)
+            record["subject"] = name
+            record["payloads"]["verifier"] = script["payloads"]["verifier"]
+            subjects.append(record)
+            rows.append(record)
+            rows.append(dict(item(controls, control=name), replay=failure(name, origin, f.timer)))
+            verdict = item(controls, case=name).copy()
+            del verdict["actions"]
+            rows.append(dict(verdict, variants=[dict(change=name, combined=False, trial="before",
+                                                     descriptorSha256=valid["descriptorSha256"])]))
+
     engine = current = None
     identify("role-peer")
     races = []
@@ -492,7 +510,8 @@ def peers(f):
                                  descriptorSha256=descriptor))
                 rows.append(item(controls, result="exercise", timing=dispatch))
         if not combined:
-            exercise(*LOST)
+            lost = exercise(*LOST)
+            verifiers(subjects[-1], lost)
             for name in ("matching-proof", "foreign-proof", "fence-proof"):
                 exercise("evidence-pair-01", name)
             rows.append(dict(result="pass", case="valid-orderings", trial="verifier", seed=1,
@@ -505,17 +524,13 @@ def peers(f):
             exercise("timer-consumed-01", "after-fire")
 
     for name in ("duplicate-entry", "reset-timer", "reset-dispatch", "session-drift", "forged-replay",
-                 "same-wrong-answer", "leaked-fence", "swapped-history", "projection-drift", "accept-all",
-                 "reject-all", "attempt-id-only", "mixed-admission", "wrong-cut", "short-capture"):
+                 "same-wrong-answer", "leaked-fence", "swapped-history", "projection-drift",
+                 "mixed-admission", "wrong-cut", "short-capture"):
         variants = []
         for catch in (c for c in controls if c.get("control") == name):
             change, combined, timing = catch["change"], catch["combined"], catch["timing"]
             descriptor = identify(change, combined)
-            if catch["assertion"].startswith("evidence-"):
-                exercise(TIMER, "before")
-                exercise(TIMER, "after")
-                origin = exercise(*LOST)
-            elif name == "mixed-admission":
+            if name == "mixed-admission":
                 origin = races[0]
             else:
                 case = "wire-01" if change == "disposition-drift" else TIMER
@@ -956,6 +971,8 @@ class Receipts(unittest.TestCase):
                             (dict(timing="dispatch-after"), dict(offsets=[])),
                             (dict(change="disposition-drift"), dict(replay=None)),
                             (dict(change="mixed-admission"), dict(matrix=1)),
+                            (dict(change="leaked-fence"), dict(isolated=False)),
+                            (dict(change="reject-all"), dict(isolated=1)),
                             (dict(change="wrong-cut"), dict(result="failed")),
                             (dict(trial="timeout"), dict(result="skipped")),
                             (dict(trial="effect-request"), dict(status="unsupported")),
@@ -981,7 +998,7 @@ class Receipts(unittest.TestCase):
 
     def test_capture_in_unpaired_exercises(self):
         for case, trial, peer in (("settings-01", "takeover-missing", "role-peer"),
-                                  (TIMER, "before", "accept-all"), (TIMER, "after", "reject-all")):
+                                  (TIMER, "before", "separate-peer"), (TIMER, "after", "combined-peer")):
             rows = deepcopy(self.judge)
             start = rows.index(item(rows, subject=peer))
             order = item(rows[start+1:], result="exercise", case=case, trial=trial)["order"]
@@ -1035,11 +1052,60 @@ class Receipts(unittest.TestCase):
                 with self.subTest(change=change, mutation=mutation), self.assertRaises(Rejected):
                     receipts.controls(stream(rows), self.f.judge, self.f.batch, self.subjects)
 
+        for mutation in ("lost-prefix", "earlier", "epoch", "extra-proof"):
+            rows = deepcopy(self.judge)
+            replay = item(rows, change="attempt-id-only")["replay"]
+            order = replay["order"]
+            if mutation == "lost-prefix":
+                lost = item(rows, case=LOST[0], trial=LOST[1])
+                replay.update(order=lost["order"] + order, actions=lost["actions"] + replay["actions"])
+            elif mutation == "earlier":  # not on the lost trial's clock
+                for event in order:
+                    event["ms"] = 0
+            elif mutation == "epoch":
+                order[-1]["epoch"] = 3
+            else:
+                replay["actions"].append("fence-proof")
+                order.append(dict(action="fence-proof", ms=order[-1]["ms"], assertion="evidence-fence"))
+            with self.subTest(mutation=mutation), self.assertRaises(Rejected):
+                receipts.controls(stream(rows), self.f.judge, self.f.batch, self.subjects)
+
         rows = deepcopy(self.judge)
         order = item(rows, change="mixed-admission")["replay"]["order"]
         order.append(dict(action="checkpoint", ms=order[-1]["ms"], head=1, entries=0, epoch=1))
         with self.assertRaisesRegex(Rejected, "mixed-admission"):
             receipts.controls(stream(rows), self.f.judge, self.f.batch, self.subjects)
+
+    def test_replaced_verifiers_belong_to_the_separate_peer(self):
+        names = [r["subject"] for r in self.subjects]
+        self.assertEqual(names[:6], ["role-peer", "separate-peer", "accept-all", "reject-all",
+                                     "attempt-id-only", "combined-peer"])
+        valid = self.subjects[1]
+        for i in (2, 3, 4):
+            with self.subTest(verifier=names[i]):
+                record = self.subjects[i]
+                self.assertEqual(record["descriptorSha256"], valid["descriptorSha256"])
+                self.assertEqual([k for k in valid["payloads"] if record["payloads"][k] != valid["payloads"][k]],
+                                 ["verifier"])
+            for mutation in ("unchanged", "engine", "shared"):
+                # Keep the trusted list and the stream in agreement.
+                rows, subjects = deepcopy(self.judge), deepcopy(self.subjects)
+                for target in (subjects[i], item(rows, subject=names[i])):
+                    if mutation == "engine":
+                        target["payloads"]["engine"] = target["payloads"]["verifier"]
+                    else:
+                        source = valid if mutation == "unchanged" else self.subjects[3 if i == 2 else 2]
+                        target["payloads"]["verifier"] = source["payloads"]["verifier"]
+                with self.subTest(verifier=names[i], mutation=mutation), self.assertRaises(Rejected):
+                    receipts.controls(stream(rows), self.f.judge, self.f.batch, subjects)
+        # The three substitutions run before the separate peer's own verdicts.
+        rows = self.judge
+        start = rows.index(item(rows, subject="accept-all"))
+        proof = rows.index(item(rows, case="evidence-pair-01"))
+        self.assertEqual(proof - start, 9)
+        with self.assertRaises(Rejected):
+            receipts.controls(stream(rows[:start] + rows[proof:proof+4] + rows[start:proof] + rows[proof+4:]),
+                              self.f.judge, self.f.batch, self.subjects)
 
     def test_private_and_public_capture_failures_have_distinct_prefixes(self):
         rows = deepcopy(self.judge)

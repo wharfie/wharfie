@@ -25,6 +25,8 @@ HEADER = (*INVENTORY, "target", "profile", "command", "delayMs", "promotion", "p
           "python", "go", "witnessSha256")
 IDENTIFY = ("subject", "payloads", "descriptorSha256", "sourceLocks", "seed", "buildMode")
 PASS = ("result", "case", "trial", "seed", "schedule")
+LOST = ("lost-start-01", "after-entry")
+VERIFIERS = ("accept-all", "reject-all", "attempt-id-only")  # in the judge's order
 
 
 def checked(fn):
@@ -336,16 +338,15 @@ def probe_records(report, doc, case, trial):
 class Order:
     """Separate marks, cut hits and observations without discarding any of them."""
 
-    def __init__(self, records, actions):
+    def __init__(self, records, actions, *, epoch=1, elapsed=0):
         require(type(records) is list and records, "trial-order")
-        require(records[0]["action"] == "fresh", "trial-origin")
+        require(epoch > 1 or records[0]["action"] == "fresh", "trial-origin")
         self.data = defaultdict(list)
         self.names, self.cuts, self.clocks = [], [], []
         self.dispatches, self.after_ack = [], []
         self.heads, self.entries = [], []
         self.records = records
         self.actions = actions
-        elapsed, epoch = 0, 1
         for event in records:
             require(type(event) is dict and type(event["action"]) is str, "trial-observation")
             elapsed = integer(event["ms"], elapsed)
@@ -389,6 +390,7 @@ class Order:
                     same(facts, dict(epoch=epoch), "worker-epoch")
                 else:
                     self.data[name].append(facts)
+        self.elapsed = elapsed
         same([name for name in self.names if name in actions], actions, "action-order")
         self.brackets = [e["bracket"] for e in records if e["action"] in ("takeover", "ack-takeover")]
         # Trial.admit checks both the fresh root and the creation before
@@ -1032,26 +1034,42 @@ def engine(raw, info, batch, engine, build_kind, subjects, *, pins=None, contend
     return results
 
 
-def interrupted(report, replay, change, leg, lost):
+def verifier_calls(report, replay, change, elapsed):
+    """One replaced verifier, on the stores and transcript the valid one accepted.
+
+    The judge logs only these calls, still on the lost trial's clock.
+    """
+    fields(replay, ("case", "trial", "seed", "actions", "order"))
+    verification = report.timer["verification"]
+    proofs = verification["actions"][:3]
+    wrong, = (i for i, proof in enumerate(proofs) if verification[proof]["mutant"] == change)
+    actions = proofs[:wrong]
+    same([replay[k] for k in ("case", "trial", "seed", "actions")], [*LOST, 1, actions], "control-replay")
+    order = Order(replay["order"], actions, epoch=4, elapsed=elapsed)
+    # Stable reads surround every call, including the one whose verdict
+    # fails. Only an accepted verdict adds a mark.
+    calls = []
+    for proof in actions:
+        order.expect(proof, dict(assertion=verification[proof]["assertion"]))
+        calls.extend(["checkpoint", "checkpoint", proof])
+    same(order.names, [*calls, "checkpoint", "checkpoint"], "verifier-calls")
+    reads = 2*wrong + 2
+    same([order.heads, order.entries], [[4]*reads, [1]*reads], "verifier-store")
+    order.finish([])
+    return order.elapsed
+
+
+def interrupted(report, replay, change, trial):
     """The caught row records the innermost interrupted trial, not a full pass."""
     fields(replay, ("case", "trial", "seed", "actions", "order"))
-    if lost is not None:
-        proofs = report.timer["verification"]["actions"][:3]
-        first_bad = {"reject-all": 0, "accept-all": 1, "attempt-id-only": 2}[change]
-        actions = lost["actions"] + proofs[:first_bad]
-        same(replay["order"][:len(lost["order"])], lost["order"], "verifier-setup")
-        case, trial = "lost-start-01", "after-entry"
-    else:
-        case = {"disposition-drift": "wire-01", "mixed-admission": "admission-01"}.get(
-            change, "timer-replay-01")
-        trial = leg
-        last = {"mixed-admission": "race-P-Q", "forged-replay": "start-discard",
-                "short-capture": "wait-committed", "same-wrong-answer": "await-terminal",
-                "session-drift": "inspect-wait", "reset-dispatch": "takeover",
-                "reset-timer": "takeover", "duplicate-entry": "takeover",
-                "admission-drift": "takeover"}.get(change, "worker")
-        full = report.cells[case, trial][3][1:]
-        actions = full[:full.index(last)+1]
+    case = {"disposition-drift": "wire-01", "mixed-admission": "admission-01"}.get(change, "timer-replay-01")
+    last = {"mixed-admission": "race-P-Q", "forged-replay": "start-discard",
+            "short-capture": "wait-committed", "same-wrong-answer": "await-terminal",
+            "session-drift": "inspect-wait", "reset-dispatch": "takeover",
+            "reset-timer": "takeover", "duplicate-entry": "takeover",
+            "admission-drift": "takeover"}.get(change, "worker")
+    full = report.cells[case, trial][3][1:]
+    actions = full[:full.index(last)+1]
     same([replay[k] for k in ("case", "trial", "seed", "actions")],
          [case, trial, 1, actions], "control-replay")
     order = Order(replay["order"], actions)
@@ -1064,21 +1082,7 @@ def interrupted(report, replay, change, leg, lost):
         launches = [3]
     same(order.dispatches, launches, "interrupted-dispatch")
     cuts = []
-    if lost is not None:
-        recovery(order, case, trial)
-        # The innermost trial records its stable read before and after
-        # *every* verifier call. Only a successful verdict adds a mark.
-        tail = []
-        for proof in proofs[:first_bad]:
-            order.expect(proof, dict(assertion=report.timer["verification"][proof]["assertion"]))
-            tail.extend(["checkpoint", "checkpoint", proof])
-        tail.extend(["checkpoint", "checkpoint"])
-        start = len(lost["order"])
-        same(order.names[start:], tail, "verifier-calls")
-        for event in order.records[start:]:
-            if event["action"] == "checkpoint":
-                same([event["head"], event["entries"]], [4, 1], "verifier-store")
-    elif change == "mixed-admission":
+    if change == "mixed-admission":
         cuts = [("peer-mapped", None)]*2
         same(order.names, ["fresh", "@peer-mapped", "@peer-mapped", "race-P-Q"], "mixed-admission")
         order.expect("race-P-Q", dict(winner=0, mapped=2))
@@ -1125,10 +1129,14 @@ def interrupted(report, replay, change, leg, lost):
 class Judge:
     """Keep setup and verdicts associated with their specific staged peer."""
 
-    def __init__(self, report, subjects):
+    def __init__(self, report, subjects, controls):
         self.report = report
         self.subjects = iter(subjects)
         self.selected = []
+        self.required = {c["case"]: c for c in controls if c["variants"]}
+        for name, assertion in (("wrong-cut", "cut-key"), ("short-capture", "short-frame")):
+            self.required[name] = dict(assertion=assertion,
+                                       variants=[dict(change=name, combined=False, trial="before")])
 
     def peer(self, label, *, combined=False):
         subject = next(self.subjects)
@@ -1213,7 +1221,8 @@ class Judge:
                     fields(reset, ("result", "timing", "assertion", "offsets", "samples"))
                     require(reset["result"] == "exercise" and reset["timing"] == row["trial"], "reset-leg")
             if not combined:
-                self.exercise(("lost-start-01", "after-entry"))
+                lost = self.exercise(LOST)
+                self.verifiers(lost["order"][-1]["ms"])
                 for trial in cases["evidence-pair-01"]["instrumented"]:
                     self.exercise(("evidence-pair-01", trial))
                 same(self.select(), dict(result="pass", case="valid-orderings", trial="verifier", seed=1,
@@ -1226,37 +1235,53 @@ class Judge:
                 self.exercise(("timer-consumed-01", "after-fire"))
         return role
 
-    def mutants(self, controls):
-        required = {c["case"]: c for c in controls if c["variants"]}
-        for name, assertion in (("wrong-cut", "cut-key"), ("short-capture", "short-frame")):
-            required[name] = dict(assertion=assertion, variants=[dict(change=name, combined=False, trial="before")])
+    def catch(self, name, variant):
+        """The driver restores the one named fault before it emits this row."""
+        cell = self.required[name]
+        row = self.select()
+        same(row, dict(result="caught", control=name, assertion=cell["assertion"], change=variant["change"],
+                       timing=variant["trial"], combined=variant["combined"], matrix="case" in cell,
+                       isolated=True, replay=row["replay"]), "caught-peer")
+        return row["replay"]
+
+    def summary(self, name, digests):
+        cell = self.required.pop(name)
+        if "case" not in cell:
+            return
+        assertion = cell["assertion"]
+        variants = [dict(v, descriptorSha256=d) for v, d in zip(cell["variants"], digests)]
+        same(self.select(), dict(result="pass", case=name, seed=1, trial=assertion, assertion=assertion,
+                                 variants=variants, schedule=["trial:"+assertion]), "peer-summary")
+
+    def verifiers(self, elapsed):
+        """Three substitutions within the separate peer's own paired run."""
+        valid = self.current
+        images = {valid["payloads"]["verifier"]["sha256"]}
+        for name in VERIFIERS:
+            variant, = self.required[name]["variants"]
+            subject = next(self.subjects)
+            image = lock(subject["payloads"]["verifier"])
+            require(image["sha256"] not in images, "shared-verifier")
+            images.add(image["sha256"])
+            same(subject, dict(valid, subject=variant["change"],
+                               payloads=dict(valid["payloads"], verifier=image)), "verifier-stage")
+            same(next(self.report.rows), subject, "peer-identify")
+            elapsed = verifier_calls(self.report, self.catch(name, variant), variant["change"], elapsed)
+            self.summary(name, [self.digest])
+
+    def mutants(self):
         # The peer run order differs from trials.json. Keep repeated labels
         # (two restart delays, two wrong answers) in their original positions.
         for name in ("duplicate-entry", "reset-timer", "reset-dispatch", "session-drift",
                      "forged-replay", "same-wrong-answer", "leaked-fence", "swapped-history",
-                     "projection-drift", "accept-all", "reject-all", "attempt-id-only",
-                     "mixed-admission", "wrong-cut", "short-capture"):
-            cell = required.pop(name)
-            assertion = cell["assertion"]
-            variants = []
-            for v in cell["variants"]:
+                     "projection-drift", "mixed-admission", "wrong-cut", "short-capture"):
+            digests = []
+            for v in self.required[name]["variants"]:
                 self.peer(v["change"], combined=v["combined"])
-                lost = None
-                if assertion.startswith("evidence-"):
-                    for leg in ("before", "after"):
-                        self.exercise(("timer-replay-01", leg))
-                    lost = self.exercise(("lost-start-01", "after-entry"))
-                row = self.select()
-                same(row, dict(result="caught", control=name, assertion=assertion, change=v["change"],
-                               timing=v["trial"], combined=v["combined"], matrix="case" in cell,
-                               replay=row["replay"]), "caught-peer")
-                interrupted(self.report, row["replay"], v["change"], v["trial"], lost)
-                variants.append(dict(v, descriptorSha256=self.digest))
-            if "case" in cell:
-                same(self.select(), dict(result="pass", case=name, seed=1, trial=assertion,
-                                         assertion=assertion, variants=variants, schedule=["trial:"+assertion]),
-                     "peer-summary")
-        require(not required and next(self.subjects, None) is None, "peer-coverage")
+                interrupted(self.report, self.catch(name, v), v["change"], v["trial"])
+                digests.append(self.digest)
+            self.summary(name, digests)
+        require(not self.required and next(self.subjects, None) is None, "peer-coverage")
 
 
 @checked
@@ -1264,9 +1289,9 @@ def controls(raw, info, batch, subjects, *, pins=None):
     """Return only the 22 passes, 19 catches and two timed exercises for Batch.check."""
     require(type(subjects) is list and len(subjects) == 22, "peer-count")
     report = Report(raw, info, batch, subjects, pins, "controls")
-    judge = Judge(report, subjects)
+    judge = Judge(report, subjects, batch.controls)
     role = judge.positive()
-    judge.mutants(batch.controls)
+    judge.mutants()
     # recovery_checks uses a fresh unannounced copy of the original peer.
     judge.current = role
     recovery_cases = ("drain-01", "stale-owner-01", "pre-start-01", "lost-start-01",

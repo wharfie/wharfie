@@ -214,11 +214,11 @@ def controls():
             variant["descriptorSha256"] = digest("peer", variant)
             rows.append(dict(result="caught", control=row["case"], assertion=trial,
                              change=variant["change"], timing=variant["trial"],
-                             combined=variant["combined"], matrix=True))
+                             combined=variant["combined"], matrix=True, isolated=True))
         rows.append(dict(row, actions=steps, schedule=["trial:" + trial, *steps]))
     for name, assertion in (("wrong-cut", "cut-key"), ("short-capture", "short-frame")):
         rows.append(dict(result="caught", control=name, assertion=assertion, change=name,
-                         timing="before", combined=False, matrix=False))
+                         timing="before", combined=False, matrix=False, isolated=True))
     return rows
 
 
@@ -524,6 +524,8 @@ class PlanControls(unittest.TestCase):
                 ("trial", "projection", "assertion", "other", "control-assertion"),
                 ("change", "admission-drift", "assertion", "authority-session", "control-coverage"),
                 ("change", "same-wrong-answer", "combined", 0, "control-coverage"),
+                ("change", "accept-all", "isolated", False, "control-coverage"),
+                ("change", "short-capture", "isolated", None, "control-coverage"),
                 ("timing", "dispatch-after", "assertion", "other", "reset-control")):
             rows = deepcopy(self.controls)
             next(r for r in rows if r.get(field) == value)[key] = change

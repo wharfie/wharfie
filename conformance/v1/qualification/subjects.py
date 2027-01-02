@@ -10,7 +10,7 @@ from typing import NamedTuple
 from compare import (ENGINES, Rejected, distinct_roles, fields, matches, read_input,
                      regular_file, require, unique_object)
 from plan import CASE_SHA, SUITE, encode, prepare, sha
-from receipts import BASE, canonical, lock, revision, steps
+from receipts import BASE, VERIFIERS, canonical, lock, revision, steps
 
 
 SCHEMAS = {"rust": "rust-portable-1", "blood": "blood.m1.3"}
@@ -112,13 +112,17 @@ def _build(engine, kind, args, ordinary, go, promotion):
 def _peer_order(controls):
     yield "role-peer", "none", False
     yield "separate-peer", "none", False
-    yield "combined-peer", "none", True
     # The standalone judge visits faults in a different order from trials.json.
+    # It replaces the separate peer's verifier before staging the combined peer.
     # Keep both reset legs and both writers even when the label repeats.
     faults = {c["case"]: c["variants"] for c in controls if c["variants"]}
+    for case in VERIFIERS:
+        for v in faults.pop(case):
+            yield v["change"], v["change"], v["combined"]
+    yield "combined-peer", "none", True
     for case in ("duplicate-entry", "reset-timer", "reset-dispatch", "session-drift",
                  "forged-replay", "same-wrong-answer", "leaked-fence", "swapped-history",
-                 "projection-drift", "accept-all", "reject-all", "attempt-id-only", "mixed-admission"):
+                 "projection-drift", "mixed-admission"):
         for v in faults.pop(case):
             yield v["change"], v["change"], v["combined"]
     require(not faults, "subject-controls")
@@ -137,6 +141,13 @@ def _peers(controls, docs):
         script = raw.replace(fault, f'FAULT = "{change}"'.encode())
         script = script.replace(writer, f"COMBINE = {combined}".encode())
         image = dict(bytes=len(script), sha256=sha(script))
+        if change in VERIFIERS:
+            # Only this program changes. The descriptor names no verifier.
+            record = deepcopy(next(p for p in peers if p["subject"] == "separate-peer"))
+            record["subject"] = label
+            record["payloads"]["verifier"] = image
+            peers.append(record)
+            continue
         # All four entry points are copies of the same patched program. The
         # loader always pins the original, including for a combined writer.
         payloads = {role: image.copy() for role in ("engine", "reader", "verifier", "probe")}
@@ -158,7 +169,7 @@ def _separate(index, builds, tools, pins, docs, peers):
     distinct_roles(
         {CASE_SHA}, {sha(encode(index))}, {p["inventorySha256"] for p in index["partitions"]},
         images, variants, {pins["changedHandler"]["sha256"]},
-        {p["payloads"]["engine"]["sha256"] for p in peers},
+        {p["payloads"][role]["sha256"] for p in peers for role in ("engine", "verifier")},
         {b.runtime for b in builds.values()}, {b.loader for b in builds.values()},
         {d["inputs"]["source"] for d in docs.values()}, {docs[BASE]["inputs"]["dependencies"]},
         *auxiliary, *toolchains)

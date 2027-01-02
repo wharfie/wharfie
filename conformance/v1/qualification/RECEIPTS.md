@@ -53,9 +53,12 @@ check the byte count in `one-winner`.
   when the driver emits only a trial for that stage. The ordinary identify
   line opens the 2000 ms group. Promotion adds another identify line before
   the 60000 ms trials.
-- `peer_subjects` is a list of all 22 independently staged identify objects
-  in driver order: `role-peer`, `separate-peer`, `combined-peer`, then the
-  19 fault subjects. Preserve repeated labels, in particular both
+- `peer_subjects` is a list of all 22 expected identify objects in driver
+  order: `role-peer`, `separate-peer`, `accept-all`, `reject-all`,
+  `attempt-id-only`, `combined-peer`, then the other 16 fault subjects.
+  The three verifier faults are the separate peer with one payload replaced.
+  Only `subject` and the `verifier` measurement differ, so they share its
+  descriptor. Preserve repeated labels, in particular both
   `reset-dispatch` legs and both `same-wrong-answer` writers. The
   `disposition-drift` subject uses `protocol-failed`. Use the original role
   peer for the final recovery exercises; there is no extra identify line.
@@ -105,9 +108,11 @@ release per engine for PRs, or 188 and 131 for promotion.
 
 `controls` checks all setup exercises, both real takeover legs for each
 writer, the verifier, admission winners, retimed dispatch controls, caught
-assertions, interrupted replays and variant summaries. It calls
-`batch.check_controls` and returns the 43 selected rows in stream order:
-22 passes, 19 catches and two retimed exercises.
+assertions, interrupted replays and variant summaries. Every catch must
+have `isolated: true`: the driver restored the named fault, and the rest of
+the rejected observation then passed. It calls `batch.check_controls` and
+returns the 43 selected rows in stream order: 22 passes, 19 catches and two
+retimed exercises.
 
 The adapter uses the standard library, local qualification modules and
 reviewed case files. It launches no processes and writes no files. A
@@ -187,10 +192,12 @@ after `after-fire` to distinguish fire alone, fire with a claim, and fire
 with STARTED. Check the separate unreleased copy's head-3 reads around
 the physical mutation even when the completed copy passed.
 
-In the three verifier catches, the lost trial must retain both stable
-head-4 reads for each call, including the call whose verdict fails.
-Only earlier successful calls have proof marks. `mixed-admission` instead
-fails at the winner check, before any admission checkpoint.
+The three verifier catches follow the separate peer's `after-entry` trial
+and precede its proof exercises. Each replay holds only the calls made with
+the replaced verifier, at epoch 4 on that trial's clock. Every call needs
+both stable head-4 reads, including the call whose verdict fails. Only
+earlier successful calls have proof marks. `mixed-admission` instead fails
+at the winner check, before any admission checkpoint.
 
 ## Synthetic checks
 

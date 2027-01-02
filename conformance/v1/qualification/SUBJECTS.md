@@ -72,9 +72,12 @@ probes use the digest of the ordinary executable followed by one NUL.
 `peers` contains the 22 identify objects in standalone judge order. Each
 script derives from the exact [peer.py](../driver/peer.py) template with
 the selected fault and writer constants. Its four entry points and runtime
-lock share the patched script; the loader pins the original. Both restart
-legs and both wrong-answer writers retain their positions. Only
-`disposition-drift` uses `protocol-failed`. The judge always uses 2000 ms.
+lock share the patched script; the loader pins the original. The judge runs
+`accept-all`, `reject-all` and `attempt-id-only` on the separate peer's own
+stores. Each keeps that peer's descriptor and other programs, and replaces
+only the `verifier`. Both restart legs and both wrong-answer writers retain
+their positions. Only `disposition-drift` uses `protocol-failed`. The judge
+always uses 2000 ms.
 
 The [synthetic tests](test_subjects.py) bind temporary files and validate
 complete engine and judge reports in both modes. They need Python 3.10+
