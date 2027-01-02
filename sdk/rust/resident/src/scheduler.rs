@@ -28,6 +28,91 @@ struct Active<'scope> {
     calls: mpsc::Receiver<EffectCall>,
 }
 
+// Share slot accounting, launch lifetime, supervision, poll and drain.
+// Only the explicitly staged host selects a different transaction format.
+enum Profile {
+    Embedded,
+    #[cfg(all(feature = "portable", target_os = "linux"))]
+    Portable(Box<crate::ledger::portable::Worker>),
+}
+
+impl Profile {
+    fn stop(&self, db: &mut Ledger, epoch: i64) -> Result<()> {
+        match self {
+            Self::Embedded => db.drain(epoch),
+            #[cfg(all(feature = "portable", target_os = "linux"))]
+            Self::Portable(worker) => worker.stop(db),
+        }
+    }
+
+    fn has_ready_work(&self, db: &mut Ledger, epoch: i64) -> Result<bool> {
+        match self {
+            Self::Embedded => db.has_ready_work(epoch),
+            #[cfg(all(feature = "portable", target_os = "linux"))]
+            Self::Portable(worker) => Ok(worker.ready(db)?.is_some()),
+        }
+    }
+
+    fn settle(
+        &self,
+        db: &mut Ledger,
+        runner: &dyn Runner,
+        session: &mut Session,
+        result: thread::Result<Result<Event>>,
+    ) -> Result<()> {
+        #[cfg(all(feature = "portable", target_os = "linux"))]
+        if let Self::Portable(worker) = self {
+            return worker.finish(db, runner, session, result.ok().and_then(Result::ok));
+        }
+        match result {
+            Ok(Ok(event)) => {
+                db.commit(session, event, now_ms()?)?;
+                if let Some(fence) = &session.run.attempt_fence {
+                    runner.committed(fence);
+                }
+            }
+            lost => {
+                db.abandon(session, now_ms()?)?;
+                if let Ok(Err(error)) = lost {
+                    warn(format_args!(
+                        "{}: outcome unknown: {error:#}",
+                        session.run.name()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(feature = "portable", target_os = "linux"))]
+pub(crate) fn staged(
+    host: &dyn Host,
+    root: &Path,
+    runner: &dyn Runner,
+    db: &mut Ledger,
+    worker: crate::ledger::portable::Worker,
+) -> Result<()> {
+    let epoch = worker.epoch();
+    let mut signals = StopSignals::listen(false)?;
+    let triggers = triggers::Service::open(host, false)?;
+    thread::scope(|scope| {
+        coordinate(
+            scope,
+            host,
+            root,
+            runner,
+            db,
+            epoch,
+            1,
+            &mut signals,
+            triggers,
+            &mut Vec::new(),
+            Profile::Portable(Box::new(worker)),
+        )
+    })
+}
+
 // SQLite stays on one thread. Each occupied slot owns one physical attempt;
 // pending runs, timers and signals consume no threads or child processes.
 pub fn serve(host: &dyn Host, root: &Path, options: &[String], managed: bool) -> Result<()> {
@@ -104,6 +189,7 @@ pub fn serve(host: &dyn Host, root: &Path, options: &[String], managed: bool) ->
             &mut signals,
             triggers,
             &mut active,
+            Profile::Embedded,
         );
         // On loss of authority, drop all effect receivers first. The scope
         // then keeps the child deadlines and reaping alive without accepting
@@ -137,18 +223,25 @@ fn coordinate<'scope>(
     signals: &mut StopSignals,
     mut triggers: triggers::Service<'_>,
     active: &mut Vec<Active<'scope>>,
+    profile: Profile,
 ) -> Result<()> {
     // When to try again after an activity could not be launched.
     let mut retry: Option<Instant> = None;
     let mut failure = None;
+    #[cfg(all(feature = "portable-test", debug_assertions, target_os = "linux"))]
+    let mut first = matches!(profile, Profile::Portable(_));
     loop {
+        #[cfg(all(feature = "portable-test", debug_assertions, target_os = "linux"))]
+        if first {
+            crate::portable::control::begin_pass()?;
+        }
         if signals.take_stop() {
-            db.drain(epoch)?;
+            profile.stop(db, epoch)?;
             triggers.close();
         }
         // Whether an interrupted attempt may now be repeated in a free slot.
         let mut repeats = false;
-        if failure.is_none() {
+        if failure.is_none() && matches!(profile, Profile::Embedded) {
             let turned = triggers.turn(db, epoch).and_then(|()| {
                 db.turn_job(host, root, epoch, now_ms()?)?;
                 let slot = active.len() < limit && retry.is_none_or(|at| at <= Instant::now());
@@ -178,33 +271,20 @@ fn coordinate<'scope>(
                 attempt,
                 ..
             } = active.swap_remove(index);
-            match attempt.join() {
-                Ok(Ok(event)) => {
-                    db.commit(&mut session, event, now_ms()?)?;
-                    if let Some(fence) = &session.run.attempt_fence {
-                        runner.committed(fence);
-                    }
-                }
-                lost => {
-                    db.abandon(&mut session, now_ms()?)?;
-                    if let Ok(Err(error)) = lost {
-                        warn(format_args!(
-                            "{}: outcome unknown: {error:#}",
-                            session.run.name()
-                        ));
-                    }
-                }
-            }
+            profile.settle(db, runner, &mut session, attempt.join())?;
         }
         let due = retry.is_none_or(|at| at <= Instant::now());
         let mut launch = None;
-        if due && active.len() < limit && (repeats || db.has_ready_work(epoch)?) {
+        if due && active.len() < limit && (repeats || profile.has_ready_work(db, epoch)?) {
             match runner.launch() {
                 Ok(ready) => {
                     launch = Some(ready);
                     retry = None;
                 }
                 Err(error) => {
+                    if !matches!(profile, Profile::Embedded) {
+                        return Err(error);
+                    }
                     if retry.is_none() {
                         warn(format_args!("activities paused: {error:#}"));
                     }
@@ -215,7 +295,7 @@ fn coordinate<'scope>(
         // A signal may have arrived while preparing a launch. Until the
         // claim below we can still drop it without starting the activity.
         if signals.take_stop() {
-            db.drain(epoch)?;
+            profile.stop(db, epoch)?;
         }
         // An interrupted attempt goes first, because it can hold a writer
         // group. Its number of attempts is limited, so other work follows.
@@ -228,8 +308,17 @@ fn coordinate<'scope>(
         }
         let work = match work {
             Some(work) => work,
-            None => db.next_work(epoch, launch.is_some())?,
+            None => match &profile {
+                Profile::Embedded => db.next_work(epoch, launch.is_some())?,
+                #[cfg(all(feature = "portable", target_os = "linux"))]
+                Profile::Portable(worker) => worker.next(db, launch.as_deref())?,
+            },
         };
+        #[cfg(all(feature = "portable-test", debug_assertions, target_os = "linux"))]
+        if first {
+            crate::portable::control::end_pass(&work)?;
+            first = false;
+        }
         // Timers, draining and in-flight attempts continue during a pause.
         let sleep_ms = match work {
             Work::Attempt(mut session, frame) => {
@@ -249,7 +338,11 @@ fn coordinate<'scope>(
                         attempt,
                         calls,
                     }),
-                    Err(_) => db.abandon(&mut session, now_ms()?)?,
+                    Err(_) => match &profile {
+                        Profile::Embedded => db.abandon(&mut session, now_ms()?)?,
+                        #[cfg(all(feature = "portable", target_os = "linux"))]
+                        Profile::Portable(worker) => worker.finish(db, runner, &session, None)?,
+                    },
                 }
                 continue;
             }
@@ -260,6 +353,10 @@ fn coordinate<'scope>(
                 drop(launch);
                 triggers.close();
                 if active.is_empty() {
+                    #[cfg(all(feature = "portable", target_os = "linux"))]
+                    if let Profile::Portable(worker) = &profile {
+                        return worker.release(db);
+                    }
                     db.release_worker(epoch)?;
                     // Losing the receipt's reader cannot undo a completed drain.
                     let _ = writeln!(io::stdout(), "{}", json!({"status":"IDLE", "epoch":epoch}));
@@ -268,7 +365,11 @@ fn coordinate<'scope>(
                 50
             }
             Work::Idle { next_due } => {
-                let now = now_ms()?;
+                let now = match &profile {
+                    #[cfg(all(feature = "portable-test", debug_assertions, target_os = "linux"))]
+                    Profile::Portable(_) if next_due.is_some() => crate::portable::control::now()?,
+                    _ => now_ms()?,
+                };
                 let poll = if active.is_empty() { 200 } else { 50 };
                 next_due.map_or(poll, |due| due.saturating_sub(now).min(poll))
             }

@@ -22,7 +22,7 @@ fn javascript_order(a: &str, b: &str) -> Ordering {
     }
 }
 
-fn canonical(value: &Value, out: &mut Vec<u8>) {
+pub(crate) fn canonical(value: &Value, out: &mut Vec<u8>) {
     match value {
         Value::Array(items) => {
             out.push(b'[');
@@ -54,11 +54,41 @@ fn canonical(value: &Value, out: &mut Vec<u8>) {
 }
 
 /// `domain` contains no NUL, so it can't run into the value.
-fn id(prefix: &str, domain: &str, value: Value) -> String {
+pub(crate) fn id(prefix: &str, domain: &str, value: Value) -> String {
     let mut bytes = format!("{domain}\0").into_bytes();
     canonical(&value, &mut bytes);
-    let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(bytes));
-    format!("{prefix}_{digest}")
+    let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(&bytes));
+    let id = format!("{prefix}_{digest}");
+    #[cfg(all(feature = "portable-test", debug_assertions, target_os = "linux"))]
+    trace::record(&id, bytes);
+    id
+}
+
+// The offline probe observes the actual inputs to the identity function.
+// Only the probe enables collection, for one synthetic descriptor on this
+// thread. Nested uses (e.g. invocation -> continuation) may repeat an ID.
+#[cfg(all(feature = "portable-test", debug_assertions, target_os = "linux"))]
+pub(crate) mod trace {
+    use std::{cell::RefCell, collections::BTreeMap};
+
+    type Inputs = BTreeMap<String, Vec<u8>>;
+    thread_local! {
+        static INPUTS: RefCell<Option<Inputs>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn record(id: &str, bytes: Vec<u8>) {
+        INPUTS.with_borrow_mut(|slot| {
+            if let Some(inputs) = slot {
+                inputs.insert(id.to_owned(), bytes);
+            }
+        });
+    }
+
+    pub(crate) fn collect<T>(derive: impl FnOnce() -> T) -> (T, Inputs) {
+        let previous = INPUTS.replace(Some(Inputs::new()));
+        let result = derive();
+        (result, INPUTS.replace(previous).unwrap())
+    }
 }
 
 /// The executable holds the handlers, their dependencies, this resident and
@@ -184,7 +214,11 @@ pub struct Activation<'a> {
 }
 
 impl Activation<'_> {
-    fn id(&self, prefix: &str, domain: &str) -> String {
+    pub(crate) fn continuation(&self) -> String {
+        self.id("wfc", "wharfie:workflow-continuation:v1")
+    }
+
+    pub(crate) fn id(&self, prefix: &str, domain: &str) -> String {
         id(
             prefix,
             domain,
@@ -211,7 +245,7 @@ impl Activation<'_> {
             "wharfie:workflow-invocation:v1",
             json!({
                 "runId": self.run_id,
-                "continuationId": self.id("wfc", "wharfie:workflow-continuation:v1"),
+                "continuationId": self.continuation(),
                 "stepId": self.step_id,
                 "stepIndex": self.step_index,
                 "activityId": activity_id,

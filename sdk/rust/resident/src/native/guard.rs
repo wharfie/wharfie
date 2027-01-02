@@ -39,6 +39,9 @@ use std::{
 };
 use wharfie_app::host::MODE;
 
+#[cfg(all(feature = "portable", target_os = "linux"))]
+pub(crate) mod portable;
+
 /// This role is the resident's own, and the SDK doesn't know it.
 pub const ROLE: &str = "guard";
 
