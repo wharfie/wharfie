@@ -32,8 +32,9 @@ through the blocked inspection.
 ## Drain and worker exit
 
 Check the acknowledged worker at the current epoch before invoking drain
-and again while the drainer is stopped at exec. Process any pending worker
-stop without blocking. A ptrace exit event already disqualifies the worker,
+and again while the drainer is stopped at exec. Process every queued worker
+stop without blocking, since an ordinary one can precede the exit event.
+A ptrace exit event already disqualifies the worker,
 even if the final wait status is still pending. The interrupted drain uses
 the same liveness check.
 
@@ -113,9 +114,20 @@ repairs the file and supplies the correct hook bytes.
   retention from a successful app exit or publish any of these bytes.
 * With a live worker, stop the guard immediately before exit and read
   the whole STARTED snapshot again. ABANDONED must follow supervision.
+  Accept `exit_group` from any thread, or `exit` by the last one.
   A stale worker reporting a genuine result must outlive its guard.
   In the interrupted drain trial, audit the refusing process for signal
   attempts, including nonfatal sends that leave no journal change.
+* In `live-exit-unconfirmed` check the same evidence after ABANDONED is
+  committed. Rust reaps its guard before it would read the seal, so an
+  unread seal proves nothing until then. The worker may already have
+  unlinked the pair. Use the descriptors pinned at the guard's writes and
+  never look for the files by name.
+* ABANDONED and a correct physical exit cannot show that confirmation was
+  withheld. In both `-unconfirmed` trials require the
+  [settlement input](PUBLICATION.md) itself. The peers `ignore-withhold`,
+  `socket-seal-read` and `socket-receipt-read` have the right history and
+  exit but a worker that could have known.
 
 ## Eligibility and fencing
 

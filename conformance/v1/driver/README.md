@@ -117,8 +117,10 @@ progress. `processes.py` observes [permission to launch](LAUNCH.md)
 on the prepared guard's channel. The worker must already have flushed its
 acquisition line and committed STARTED. Check that decision at permission,
 then again with the guard stopped at creation and the handler stopped
-at exec. The worker stays runnable during the reads; concurrent store
-writes fail the proof. Match the guard PID through
+at exec. The worker stays runnable during the reads. Any file change it
+starts before exec fails the proof, as does one still in flight from it or
+the guard at permission. The guard may write private evidence, but no
+observed write, rename or truncation of the store. Match the guard PID through
 delivery, and check the group is gone at guard exit, before reparenting.
 An orphan reaped by the judge cannot satisfy this check.
 
@@ -143,7 +145,8 @@ reader or writer open. After group exit the observer checks for residual
 bytes and requires EOF; a retained writer fails even if the leader exited.
 For file stdout it compares the final size and bytes after shutdown.
 For every activity bind the prefilled input at exec and each subsequent
-accepted pipe write to the same start. Check the queue at held cuts and
+accepted pipe write to the same start, and refuse a kernel copy into that
+pipe. Check the queue at held cuts and
 require EOF after shutdown. Even draining a duplicate before the final
 check cannot undo its write. Decoder, identity and verifier commands must read
 the complete supplied bytes and then EOF, even for a refusal. Inherited

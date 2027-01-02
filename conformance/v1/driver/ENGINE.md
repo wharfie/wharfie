@@ -71,6 +71,11 @@ inputs. The judge still fails, and the result is not a qualification.
   worker. Flush the acquisition line before dispatch. Close inherited
   operator streams in the guard. The witness owns its journals and gates;
   engines must never read or write them.
+  Commit an acquisition before writing any byte of its line. Only the
+  worker may change the store. The guard can write its own evidence but
+  never the database, its journal or a replacement, even on behalf of a
+  live worker. Send the activity's start with `write` or `writev`; the
+  judge refuses `sendfile`, `splice`, `tee` and `vmsplice` into that input.
 * `reader`: no arguments, null stdin, descriptor, pin and root environment
   variables as above. Exit 0, empty stderr, stdout one strict UTF-8
   [Observation 1](../observations.md#committed) document ≤16 MiB, EOF.
@@ -109,6 +114,10 @@ inputs. The judge still fails, and the result is not a qualification.
   or empty stdout and exit 2 on rejection. Use uint32be lengths, 1..1 MiB
   bodies, EOF and empty stderr. The two order files share one answer;
   the extra literal and complete trailing descriptor are separate inputs.
+  A probe or verifier that takes stdin must read it through EOF before
+  exiting, **including when it refuses**. Finish reading after a length,
+  UTF-8, syntax or depth error, then exit 2. Leaving bytes behind fails
+  `input-unconsumed`, and never reading the end fails `input-eof`.
   `identity-rows TRIAL` takes one length-framed synthetic descriptor and
   returns one framed array of 13 `{canonicalHex,sha256,id}` records in
   vector order (`check`, generation 1, both codec vectors). Both hex
@@ -200,7 +209,7 @@ uses its own case label for `poll-empty` and `fire-committed` as well.
 | `stale-owner-01` | `reporter-ready`, `stale-rejected` | Acting epoch and capture attempt. Before the writer lock after physical completion, the release additionally has `inject` equal to `stale-attempt`, `stale-generation`, `stale-fence`, `stale-head`, `stale-epoch` or `stale-session`. Change only that field in a one-shot commit submission: head 3→2, epoch 2→1, or distinct same-length opaque session bytes at epoch 2. Hit `stale-rejected` only after real fenced refusal. Resume the unmodified reporter. |
 | `pre-start-01` | `prepared`, `claimed` | Before claim with trusted guard ready (null attempt) / after claim before STARTED (capture attempt). Acting worker epoch. |
 | `lost-start-01` | `started`, `released`, `mid-header` | Capture attempt, acting epoch. After fenced commit before release / after release before delivery / after two header bytes. Serialize the delivery cut with the supervisor. |
-| `guard-01` | `withhold-exit` | Capture attempt, acting epoch. Hit after delivery while held. Withhold the confirmation from settlement only. Keep supervising and recording the actual exit, even if the worker dies. |
+| `guard-01` | `withhold-exit` | Capture attempt, acting epoch. Hit after delivery while held, once the worker has the guard's word that the whole start was delivered. Withhold the confirmation from settlement only. Keep supervising and recording the actual exit, even if the worker dies. Until it has committed ABANDONED a live worker must not read anything that confirms the exit. See the [accepted evidence](PUBLICATION.md). |
 
 For the first offline admission only, the arm has `epoch:null` because no
 authority has yet been assigned. Return a positive acquired epoch in the
@@ -231,7 +240,9 @@ to a release binary for this purpose.
 
 At `released` and `mid-header` the witness stays alive without reading
 even on EOF. Keep the guard alive across owner death. The driver measures
-zero or two bytes before and after that death, explicitly kills the group
+zero or two bytes before and after that death. The guard must have written
+both header bytes before the worker starts to report `mid-header`; an
+acknowledgement alone is not enough. The driver then explicitly kills the group
 and checks the final channel contents. On both ordinary-mode effect
 trials the writer emits both frames in one write, closes and exits 0.
 Reject immediately, send nothing, and finish shutdown within the original
