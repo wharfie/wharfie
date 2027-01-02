@@ -205,7 +205,9 @@ pub fn m1_timer() -> Map<String, Value> {
 }
 
 impl Application {
-    /// Check the declaration, and add the fields that a profile fixes.
+    /// Check the declaration, and add the fields that a profile fixes. This
+    /// accepts every kind of step. Only [`Self::descriptor`] refuses those that
+    /// `m1.timer.v1` lacks.
     pub fn contract(&self, fixed: &Map<String, Value>) -> Result<Value, Error> {
         let (activities, workflows) = (&self.activities, &self.workflows);
         ensure(logical_id(&self.app_id), "the application ID is invalid")?;
@@ -254,12 +256,15 @@ impl Application {
             Step::Signal { .. } => false,
         });
         ensure(supported, "m1.timer.v1 has no signals or activity timeouts")?;
-        Ok(json!({
+        let descriptor = json!({
             "kind": "wharfie.portable.descriptor",
             "descriptorVersion": 1,
             "revisionScheme": "wharfie:portable-revision:v1",
             "contract": contract,
-        }))
+        });
+        let fits = descriptor.to_string().len() <= json::MAX_BYTES;
+        ensure(fits, "the descriptor exceeds 1 MiB")?;
+        Ok(descriptor)
     }
 }
 
@@ -317,5 +322,19 @@ mod tests {
             let app = read(json!([step])).unwrap();
             assert!(app.descriptor().is_err(), "{step}");
         }
+    }
+
+    #[test]
+    fn a_descriptor_has_at_most_one_mebibyte() {
+        let compile = |length: usize| {
+            let input = json!({"kind": "literal", "value": "x".repeat(length)});
+            let step = json!({"id": "a", "kind": "activity", "activity": "go", "input": input});
+            // The contract alone still fits.
+            read(json!([step])).unwrap().descriptor()
+        };
+        let room = json::MAX_BYTES - compile(0).unwrap().to_string().len();
+        let largest = compile(room).unwrap().to_string();
+        assert_eq!(largest.len(), json::MAX_BYTES);
+        assert!(compile(room + 1).is_err());
     }
 }
