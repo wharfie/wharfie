@@ -54,7 +54,8 @@ SQLite stops there. Damage that erases all distinguishing evidence can
 look exactly like stale data, an empty file, or an unsynced write. The
 format cannot authenticate that history. Conversely, a coincidental
 header signature or matching checksum can cause a conservative refusal.
-So can a power loss that keeps only part of a reused, unsynced file.
+So can a power loss that keeps only part of an unsynced file, including a
+new file whose header sector reads back as zeros.
 
 The comparison with the main file relies on entry emptying SQLite's page
 cache before each transaction. Otherwise SQLite can log a page that an
