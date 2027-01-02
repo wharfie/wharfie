@@ -40,6 +40,19 @@ priv fn unsynced(header: [u8]) -> bool {
     journal_word(header, 0) == 0 && journal_word(header, 4) == 0 && journal_word(header, 8) == 0
 }
 
+// Another writer can reserve and reuse an abandoned file after we checked
+// for a reservation. It replaces the header, with a new random seed, before
+// any record. Each record is three writes, so for a moment an old checksum
+// covers old data under a new page number.
+priv fn reused(fd: i32, first: [u8], deadline: i64) -> bool needs { Os } fails { Error } {
+    let now: Vec<u8> = Vec.filled(28, 0)
+    if journal_read(fd, 0, mut now, deadline)? != now.len() { return true }
+    for i in 0..now.len() {
+        if now[i] != first[i] { return true }
+    }
+    false
+}
+
 // SQLite checks for a super-journal at EOF *before* walking the headers.
 // A single-database writer never emits that trailer. Refuse the signature
 // even in a stale tail; never interpret or follow a pathname from the file.
@@ -99,6 +112,21 @@ priv fn journal_record(record: [u8], original: u64, prefix: Vec<u8>) fails { Err
     }
 }
 
+// SQLite syncs the header above a record before it writes that page. Under
+// an unsynced header the main file must still hold the recorded bytes. A
+// difference shows that a synced header was damaged. Stock SQLite can also
+// record a page freed by an earlier transaction from its cache, without
+// matching the file. Entry empties that cache before every transaction.
+priv fn unwritten(file: MainFile, record: [u8]) needs { Sql } fails { Error } {
+    let page: Vec<u8> = Vec.filled(PAGE, 0)
+    let rc = Sql.read(file, mut page, ((journal_word(record, 0) - 1) * PAGE).to_i64())
+    if rc == 522 { fail wrong() }
+    if rc != 0 { fail sql_error(rc) }
+    for i in 0..PAGE {
+        if page[i] != record[i + 4] { fail wrong() }
+    }
+}
+
 // A previous writer's unsynced *records* can extend past today's last
 // sector. A synced magic prefix, one damaged magic byte, or the journal's
 // size fields at their header offsets are evidence of a header instead.
@@ -112,6 +140,23 @@ priv fn next_header(header: [u8], used: u64, original: u64, sector: u64) -> bool
     if !sizes && !geometry { return false }
     if used != 28 || !unsynced(header) { fail wrong() }
     true
+}
+
+// Only old records can follow the last header. SQLite writes each header
+// after syncing the one before it, and a file with a synced first header is
+// rolled back and deleted, never reused. A synced header past this point
+// shows damage before it, even if every record above still matches main.
+// All headers share the three sizes. A page can hold the magic alone as data.
+priv fn last_header(fd: i32, size: u64, end: u64, original: u64, sector: u64, deadline: i64) needs { Os } fails { Error } {
+    let header: Vec<u8> = Vec.filled(28, 0)
+    let at = end
+    if at % sector != 0 { at += sector - at % sector }
+    while at < size {
+        let used = journal_read(fd, at, mut header, deadline)?
+        if magic_matches(header, used) == 8 && used == 28 && journal_word(header, 16) == original &&
+            journal_word(header, 20) == sector && journal_word(header, 24) == PAGE { fail wrong() }
+        at += sector
+    }
 }
 
 priv fn journal_segments(fd: i32, size: u64, first: Vec<u8>, live: bool, prefix: Vec<u8>, file: MainFile, deadline: i64) needs { Os, Sql } fails { Error } {
@@ -160,6 +205,7 @@ priv fn journal_segments(fd: i32, size: u64, first: Vec<u8>, live: bool, prefix:
                 fail wrong()
             }
             journal_record(record, original, prefix)?
+            if cold { unwritten(file, record)? }
             if !cold && journal_word(record, 0) == 1 { page_one = true }
             at += record.len()
         }
@@ -173,6 +219,7 @@ priv fn journal_segments(fd: i32, size: u64, first: Vec<u8>, live: bool, prefix:
         }
         if at % sector != 0 { at += sector - at % sector }
     }
+    if !live { last_header(fd, size, at, original, sector, deadline)? }
     if !page_one { original_size(prefix, original)? }
 }
 
@@ -210,8 +257,21 @@ priv fn check_journal(store: Store, file: MainFile, prefix: Vec<u8>, deadline: i
         journal_extent(file, pages, true)?
     } else {
         if used != first.len() { fail wrong() }
-        single_database(fd, size.to_u64(), deadline)?
-        journal_segments(fd, size.to_u64(), first, held != 0, prefix, file, deadline)?
+        let proved = try {
+            // A live writer proved this file before it could reserve it.
+            // SQLite reads no journal beside a reservation.
+            if held == 0 { single_database(fd, size.to_u64(), deadline)? }
+            journal_segments(fd, size.to_u64(), first, held != 0, prefix, file, deadline)?
+            true
+        } catch {
+            e => {
+                // Only an unsynced file can change under SHARED. If its next
+                // writer has started, these bytes prove nothing: start again.
+                if !unsynced(first) || !reused(fd, first, deadline)? { fail e }
+                false
+            }
+        }
+        if !proved { return false }
     }
     let (now_dev, now_ino, now_links) = metadata(dir, c"blood.sqlite3-journal", 256)?
     if now_links > 1 { fail wrong() }
