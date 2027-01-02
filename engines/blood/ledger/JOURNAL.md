@@ -32,6 +32,14 @@ up to the first incomplete record or checksum mismatch. Each one must
 still equal its main page: a difference shows a damaged synced header.
 These records cannot supply the committed page count.
 
+If the **first** header is unsynced, nobody has written the main file since
+any record in this journal. After the first mismatch, compare the older
+records too, whatever seed they were given. This finds a synced header that
+lost its seed as well. Work out each seed from the record's checksum and
+compare only a record with the same seed as the one before it: a writer
+killed between its three writes can leave a new page number over old data
+at the start of an older run.
+
 After that last header, check every later sector boundary for the full
 magic followed by this journal's three size fields. SQLite writes each
 header after syncing the one before it. It rolls back and deletes a file

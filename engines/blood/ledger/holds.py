@@ -533,10 +533,11 @@ def longer_main(f):
 def interrupted_header(f, instrumented, kind):
     # Both committed identities match here. Only the main pages, already
     # different from their before-images, contradict twelve zeroed bytes.
+    # "seed" zeroes sixteen: no record verifies under that header any more.
     root = private(f.base / ("interrupted-" + kind))
     f.start(root, f.p)
     prior = (root / DB).read_bytes()
-    interrupted(instrumented, root, "rewrite-more" if kind == "first" else "rewrite-spill")
+    interrupted(instrumented, root, "rewrite-spill" if kind == "next" else "rewrite-more")
     segments = journal_pages(root, prior)
     journal = root / (DB + "-journal")
     raw = journal.read_bytes()
@@ -546,15 +547,18 @@ def interrupted_header(f, instrumented, kind):
         sector = int.from_bytes(raw[20:24], "big")
         at = (sector + 4104 + sector - 1) // sector * sector
     assert raw[at:at + 8] == MAGIC
-    journal.write_bytes(raw[:at] + bytes(12) + raw[at + 12:])
+    if kind == "seed":
+        assert len(segments[0]) > 1 and raw[12:16] != bytes(4)
+    lost = 16 if kind == "seed" else 12
+    journal.write_bytes(raw[:at] + bytes(lost) + raw[at + lost:])
     # SQLite ignores the first damaged header, or stops at the next one and
     # deletes the journal. Neither copy returns to the committed image.
     copy = shutil.copytree(root, f.base / (root.name + "-witness"))
     with closing(sqlite3.connect(copy / DB)) as db:
-        state = "FROZEN" if kind == "first" else "IDLE"
+        state = "IDLE" if kind == "next" else "FROZEN"
         assert db.execute("SELECT state FROM authority").fetchone() == (state,)
     assert (copy / DB).read_bytes() != prior
-    assert (copy / (DB + "-journal")).exists() == (kind == "first")
+    assert (copy / (DB + "-journal")).exists() == (kind != "next")
     refused_journal(f, root)
     journal.write_bytes(raw)
     f.receipt(f.call(root, "inspect"))
@@ -1661,7 +1665,7 @@ def main(base):
     cases += [(before_mapping, normal, wrapped, mode) for mode in ("malformed", "valid", "inspect")]
     cases += [(reuse_journal, normal, wrapped, mode) for mode in ("inspect", "release", "short")]
     cases += [(header_edges, normal, wrapped, kind) for kind in ("foreign", "first", "next", "super")]
-    cases += [(interrupted_header, normal, wrapped, kind) for kind in ("first", "next")]
+    cases += [(interrupted_header, normal, wrapped, kind) for kind in ("first", "seed", "next")]
     cases += [(at_initialization, normal, wrapped), (initialize_proof, normal, wrapped),
               (later_header, normal, wrapped), (spill_suffix, normal, wrapped),
               (journal_deadline, normal, wrapped), (second_growth, normal),

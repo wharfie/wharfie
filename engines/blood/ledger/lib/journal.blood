@@ -61,16 +61,17 @@ priv fn single_database(fd: i32, size: u64, deadline: i64) needs { Os } fails { 
     if journal_read(fd, size - 8, mut end, deadline)? != 8 || magic_matches(end, 8) == 8 { fail wrong() }
 }
 
-priv fn journal_checksum(record: [u8], seed: u64) -> bool {
+// SQLite pager_cksum adds every 200th byte in reverse to the header's seed,
+// modulo 2^32. Take them off again to find the seed this record was given.
+priv fn journal_seed(record: [u8]) -> u64 {
     let data = record[4..PAGE + 4]
-    // SQLite pager_cksum samples every 200th byte in reverse, modulo 2^32.
-    let sum = seed
+    let sum: u64 = 0
     let i = PAGE
     while i > 200 {
         i -= 200
         sum += data[i].to_u64()
     }
-    sum % 4294967296 == journal_word(record, PAGE + 4)
+    (journal_word(record, PAGE + 4) + 4294967296 - sum) % 4294967296
 }
 
 // SQLite can truncate to the header's original page count before it
@@ -124,6 +125,26 @@ priv fn unwritten(file: MainFile, record: [u8]) needs { Sql } fails { Error } {
     if rc != 0 { fail sql_error(rc) }
     for i in 0..PAGE {
         if page[i] != record[i + 4] { fail wrong() }
+    }
+}
+
+// Nobody has written main since any record in a file whose first header was
+// never synced. So older records, under seeds we no longer have, must equal
+// main as well: a difference shows a synced header that lost its seed too.
+// A writer killed between its three writes leaves a new page number over old
+// data, but only at the start of an older run. Compare a record only if the
+// one before it was given the same seed.
+priv fn older_records(fd: i32, size: u64, start: u64, original: u64, file: MainFile, deadline: i64) needs { Os, Sql } fails { Error } {
+    let record: Vec<u8> = Vec.filled(PAGE + 8, 0)
+    let previous: u64 = 4294967296 // not a 32-bit seed
+    let at = start
+    while size - at >= record.len() {
+        if journal_read(fd, at, mut record, deadline)? != record.len() { fail wrong() }
+        let number = journal_word(record, 0)
+        let seed = journal_seed(record)
+        if seed == previous && number != 0 && number <= original { unwritten(file, record)? }
+        previous = seed
+        at += record.len()
     }
 }
 
@@ -200,7 +221,7 @@ priv fn journal_segments(fd: i32, size: u64, first: Vec<u8>, live: bool, prefix:
         if count > remaining / record.len() { fail wrong() }
         for _ in 0..count {
             if journal_read(fd, at, mut record, deadline)? != record.len() { fail wrong() }
-            if !journal_checksum(record, seed) {
+            if journal_seed(record) != seed {
                 if cold { break }
                 fail wrong()
             }
@@ -209,13 +230,16 @@ priv fn journal_segments(fd: i32, size: u64, first: Vec<u8>, live: bool, prefix:
             if !cold && journal_word(record, 0) == 1 { page_one = true }
             at += record.len()
         }
-        if cold { break }
+        if cold {
+            if unsynced(first) { older_records(fd, size, at, original, file, deadline)? }
+            break
+        }
         // Check exactly the next contiguous slot *before* rounding up.
         // A complete record under this segment's seed contradicts the
         // count, even for nRec=0. A seed collision also fails closed.
         if size - at >= record.len() {
             if journal_read(fd, at, mut record, deadline)? != record.len() { fail wrong() }
-            if journal_checksum(record, seed) { fail wrong() }
+            if journal_seed(record) == seed { fail wrong() }
         }
         if at % sector != 0 { at += sector - at % sector }
     }
