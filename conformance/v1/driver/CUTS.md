@@ -155,12 +155,13 @@ not move D. Check the earlier launch syscall as well as image exec: the
 grant fails only when it is provably before D, while an inconclusive exec
 still fails. Refuse a real STARTED time later than its launch grant.
 
-Space the public reads. Start the last one at least 100 ms, or twice the
-previous one's duration, before D. Nothing observes the store from its end
-until D. A fire committed in that gap but dated D fails only if something
-visible also comes early: the instrumented hit before D, a grant provably
-before D or an exec not provably after it. An engine that commits early and
-then waits for D before all three passes this trial in either build. The
+Space the public reads. Aim to start the last one 100 ms before D, or twice
+the previous one's duration if that is longer. It can start a little later
+and can cross D. Otherwise nothing observes the store from its end until D.
+A fire committed in that gap but dated D fails only if something visible
+also comes early: the instrumented hit before D, a grant provably before D
+or an exec not provably after it. An engine that commits early and then
+waits for D before all three passes this trial in either build. The
 controlled trials check the decision itself: no fire at D−1, then the
 sampled time and its decision at the hit. Compare all five
 physical-to-committed fence bindings across the three paired runs; a

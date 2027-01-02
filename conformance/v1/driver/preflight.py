@@ -40,6 +40,9 @@ def standalone(rows, status, release):
     same(sorted(passed), sorted(matrix(release, False) - set(SHARED)), "standalone-cells")
     mode = "release" if release else "instrumented"
     require(all(row.get("buildMode") == mode for row in (subject, *cells)), "build-mode")
+    # One run judges one engine build. Another build's cell proves nothing here.
+    build = [subject["subject"], subject["payloads"]["engine"]["sha256"]]
+    require(all([row.get("engine"), row.get("engineSha256")] == build for row in cells), "other-engine")
     return len(passed)
 
 

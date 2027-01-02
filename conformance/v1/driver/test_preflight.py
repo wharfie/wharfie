@@ -8,9 +8,12 @@ from preflight import SHARED, parse, standalone
 
 def report(release):
     mode = "release" if release else "instrumented"
-    rows = [dict(command="engine", promotion=False), dict(subject="rust", buildMode=mode)]
+    digest = "0"*64
+    rows = [dict(command="engine", promotion=False),
+            dict(subject="rust", buildMode=mode, payloads=dict(engine=dict(sha256=digest)))]
     for case, trial in sorted(matrix(release, False) - set(SHARED)):
-        rows.append(dict(result="pass", case=case, trial=trial, buildMode=mode))
+        rows.append(dict(result="pass", case=case, trial=trial, buildMode=mode,
+                         engine="rust", engineSha256=digest))
     rows.append(dict(result="incomplete", missing=[list(cell) for cell in sorted(SHARED)]))
     rows.append(dict(result="failed", assertion="missing-cells", error="Violation"))
     return rows
@@ -52,6 +55,11 @@ class Standalone(unittest.TestCase):
             "build-mode": [lambda r: edit(r, 2, buildMode="release"), lambda r: r[2].pop("buildMode"),
                            lambda r: [row.pop("buildMode") for row in r[2:-2]],
                            lambda r: edit(r, 1, buildMode="release")],
+            # The cell and its mode are right, but another build passed it.
+            "other-engine": [lambda r: edit(r, 2, engine="blood"),
+                             lambda r: edit(r, 2, engineSha256="1"*64),
+                             lambda r: r[2].pop("engineSha256"),
+                             lambda r: edit(r, 1, subject="blood")],
             "report-command": [lambda r: edit(r, 0, command="controls"),
                                lambda r: edit(r, 0, promotion=True)],
         }
