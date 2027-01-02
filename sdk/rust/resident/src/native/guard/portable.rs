@@ -607,7 +607,7 @@ fn account(
 fn transfer(
     child: &Child,
     input: Option<File>,
-    output: &mut File,
+    output: &mut (impl Read + AsFd),
     mut delivery: Option<&mut Delivery<'_>>,
     reply: Option<&Value>,
     end: Duration,
@@ -1387,6 +1387,7 @@ impl Launch for Prepared<'_> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::os::fd::BorrowedFd;
 
     #[test]
     fn prepared_scratch_must_stay_private_empty_and_linked() -> Result<()> {
@@ -1551,16 +1552,48 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    // The guard loses the CPU as soon as it has taken bytes from the pipe.
+    struct Descheduled(File);
+
+    impl Read for Descheduled {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            let n = self.0.read(bytes)?;
+            if n > 0 {
+                thread::sleep(GRACE);
+            }
+            Ok(n)
+        }
+    }
+
+    impl AsFd for Descheduled {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            self.0.as_fd()
+        }
+    }
+
     #[test]
     fn terminal_clock_includes_a_pause_after_the_read() -> Result<()> {
-        let body = json!({"protocol":"wharfie.activity","protocolVersion":1,
-            "attemptId":"a","type":"completed","sequence":1,"result":null});
-        let mut wire = Vec::new();
-        codec::write(&mut wire, &codec::canonical(&body))?;
-        let mut response = Response::default();
-        let before = Instant::now() - GRACE;
-        response.append(&wire, Some("a"), before)?;
-        assert_eq!(response.terminal, Some(before));
+        let reply = json!({"processVersion":1, "input":{"path":"/input"}});
+        let mut frame = tempfile::NamedTempFile::new()?;
+        codec::write(&mut frame, &codec::canonical(&reply))?;
+        let mut cmd = Command::new("/bin/cat");
+        cmd.arg(frame.path());
+        let mut pipes = Pipes::new(cmd, false)?;
+        let mut child = pipes.command.spawn()?;
+        drop(pipes.command);
+        // The reply is right and the mapper exits at once. Only the time
+        // since the read can refuse it.
+        let result = transfer(
+            &child,
+            None,
+            &mut Descheduled(pipes.output),
+            None,
+            Some(&reply),
+            monotonic()? + PATIENCE,
+            &mut None,
+        );
+        ensure!(child.wait()?.success());
+        ensure!(result.unwrap_err().to_string() == "supervision timeout");
         Ok(())
     }
 
