@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg_attr(all(feature = "portable-test", debug_assertions), derive(Clone))]
 pub(crate) struct Worker {
     owner: Authority,
     stage: Arc<Stage>,
@@ -10,20 +9,125 @@ pub(crate) struct Worker {
     acquired_run: Option<String>,
 }
 
-struct Submission {
+pub(super) struct Submission {
     attempt: String,
     generation: u32,
     fence: String,
 }
 
 impl Submission {
-    fn for_run(run: &Run) -> Result<Self> {
+    pub(super) fn for_run(run: &Run) -> Result<Self> {
         Ok(Self {
             attempt: run.attempt_id().context("no active attempt")?,
             generation: run.generation,
             fence: run.attempt_fence.clone().context("missing fence")?,
         })
     }
+}
+
+// A queue entry without its run is damage here, never an absent run.
+fn located(tx: &Connection, d: &Descriptor, name: &str, owner: &Authority) -> Result<History> {
+    load_for(tx, d, name, owner)?.context(Refusal::Integrity)
+}
+
+// Compare this run with the stored one only after replay has verified it
+// and its queue entry. Under matching authority, a row that cannot be read
+// is a storage failure and a missing or altered one is damage. Neither
+// shows that another writer has superseded the run.
+pub(super) fn fenced(
+    tx: &Connection,
+    d: &Descriptor,
+    owner: &Authority,
+    run: &Run,
+) -> Result<(Authority, History)> {
+    let actual = owner.require(tx, &d.id)?;
+    let live = located(tx, d, run.name(), &actual)?;
+    require_fence(tx, run, &d.id)?;
+    Ok((actual, live))
+}
+
+pub(super) fn settle(
+    db: &mut Ledger,
+    d: &Descriptor,
+    owner: &Authority,
+    run: &Run,
+    report: &Submission,
+    proof: Option<(&[u8], &Value)>,
+) -> Result<History> {
+    let epoch = owner.row.epoch;
+    let tx = db.0.transaction_with_behavior(Immediate)?;
+    let (_, mut h) = fenced(&tx, d, owner, run)?;
+    ensure!(
+        run.epoch == epoch
+            && h.run.epoch == epoch
+            && h.run.request == run.request
+            && h.run.seq == run.seq
+            && h.run.cursor == run.cursor
+            && matches!(h.run.phase, Phase::Started)
+            && h.run.attempt_id().as_ref() == Some(&report.attempt)
+            && h.run.generation == report.generation
+            && h.run.attempt_fence.as_ref() == Some(&report.fence),
+        Refusal::Stale
+    );
+    match proof {
+        Some((bytes, exit)) => {
+            let change = Change::Settle { exit: exit.clone() };
+            h.publish(&tx, change, bytes, epoch, now()?)?;
+        }
+        None => h.publish(&tx, Change::Abandon, &[], epoch, now()?)?,
+    }
+    commit(tx, &d.id, Some(&h))?;
+    Ok(h)
+}
+
+// Change a single expected binding for one real writer call. In particular,
+// leave the run, token and live authority untouched when challenging the
+// epoch or private session.
+#[cfg(all(feature = "portable-test", debug_assertions))]
+pub(super) fn challenge(
+    db: &mut Ledger,
+    d: &Descriptor,
+    owner: &Authority,
+    run: &Run,
+    inject: &str,
+    proof: Option<(&[u8], &Value)>,
+) -> Result<()> {
+    let mut writer = owner.clone();
+    let mut expected = run.clone();
+    let mut stale = Submission::for_run(run)?;
+    match inject {
+        "stale-epoch" => writer.row.epoch -= 1,
+        "stale-session" => {
+            let token = writer.session.as_mut().context("missing session")?;
+            let digit = if token.starts_with('0') { "1" } else { "0" };
+            token.replace_range(..1, digit);
+        }
+        "stale-head" => {
+            expected.seq = expected.seq.checked_sub(1).context("missing prior head")?;
+        }
+        "stale-fence" => stale.fence.push('x'),
+        "stale-attempt" => {
+            stale.attempt = ids::repeated_attempt(
+                &run.request.run_id,
+                run.start_frame()?["invocationId"]
+                    .as_str()
+                    .context("missing invocation")?,
+                stale.generation + 1,
+            )
+        }
+        "stale-generation" => stale.generation += 1,
+        _ => bail!(Refusal::Io),
+    }
+    let rejected = settle(db, d, &writer, &expected, &stale, proof)
+        .err()
+        .context("stale report accepted")?;
+    // The comparison itself must have refused. A storage failure or damage
+    // says nothing about this binding, even under a later stale label.
+    let cause = rejected.root_cause().downcast_ref::<Refusal>();
+    if !matches!(cause, Some(Refusal::Stale)) {
+        return Err(rejected);
+    }
+    Ok(())
 }
 
 impl Worker {
@@ -104,14 +208,7 @@ impl Worker {
     }
 
     fn require(&self, tx: &Connection) -> Result<Authority> {
-        let actual = Authority::read(tx, &self.stage.descriptor.id)?;
-        ensure!(
-            actual.row.epoch == self.epoch()
-                && actual.session == self.owner.session
-                && matches!(actual.row.mode.as_str(), "RUNNING" | "DRAINING"),
-            Refusal::Stale
-        );
-        Ok(actual)
+        self.owner.require(tx, &self.stage.descriptor.id)
     }
 
     pub fn stop(&self, db: &mut Ledger) -> Result<()> {
@@ -151,13 +248,14 @@ impl Worker {
         let d = &self.stage.descriptor;
         let epoch = self.epoch();
         let tx = db.0.transaction()?;
-        if self.require(&tx)?.row.mode == "DRAINING" {
+        let actual = self.require(&tx)?;
+        if actual.row.mode == "DRAINING" {
             return Ok(Work::Draining);
         }
         let timer = tx.query_row("SELECT name,due_ms FROM pending WHERE phase='WAITING' ORDER BY due_ms,rowid LIMIT 1",
             [],|r|Ok((r.get::<_,String>(0)?,r.get::<_,u64>(1)?))).optional()?;
         if let Some((name, due)) = &timer {
-            let observed = checked(&tx, d, name)?;
+            let observed = located(&tx, d, name, &actual)?;
             ensure!(observed.run.due_ms() == Some(*due), Refusal::Integrity);
             drop(tx);
             let time = now()?;
@@ -172,16 +270,17 @@ impl Worker {
                     &[],
                 )?;
                 let tx = db.0.transaction_with_behavior(Immediate)?;
-                if self.require(&tx)?.row.mode == "DRAINING" {
+                let actual = self.require(&tx)?;
+                if actual.row.mode == "DRAINING" {
                     return Ok(Work::Draining);
                 }
-                let mut h = checked(&tx, d, name)?;
+                let mut h = located(&tx, d, name, &actual)?;
                 ensure!(
                     h.data == observed.data && h.run.due_ms() == Some(*due),
                     Refusal::Stale
                 );
                 h.run.epoch = epoch;
-                require_current(&tx, &h.run, &d.id.revision_id)?;
+                require_fence(&tx, &h.run, &d.id)?;
                 h.publish(&tx, Change::Fire, &[], epoch, time)?;
                 commit(tx, &d.id, Some(&h))?;
                 #[cfg(all(feature = "portable-test", debug_assertions))]
@@ -226,16 +325,18 @@ impl Worker {
         // final live-guard checks. Otherwise COMMIT can spend the whole
         // busy timeout waiting with an already obsolete acknowledgement.
         let tx = db.0.transaction_with_behavior(Exclusive)?;
-        if self.require(&tx)?.row.mode == "DRAINING" {
+        let actual = self.require(&tx)?;
+        if actual.row.mode == "DRAINING" {
             return Ok(Work::Draining);
         }
+        // Verify the queue entry first. Losing it is not losing the turn.
+        let mut h = located(&tx, d, name, &actual)?;
         ensure!(
             writers::ready(&tx, epoch, &d.id.revision_id, &db.3)?.as_deref() == Some(name),
             Refusal::Stale
         );
-        let mut h = checked(&tx, d, name)?;
         h.run.epoch = epoch;
-        require_current(&tx, &h.run, &d.id.revision_id)?;
+        require_fence(&tx, &h.run, &d.id)?;
         h.publish(
             &tx,
             Change::Claim { nonce: nonce(&tx)? },
@@ -255,9 +356,7 @@ impl Worker {
             &[],
         )?;
         let tx = db.0.transaction_with_behavior(Exclusive)?;
-        let actual = self.require(&tx)?;
-        require_current(&tx, &h.run, &d.id.revision_id)?;
-        let mut claim = checked(&tx, d, name)?;
+        let (actual, mut claim) = fenced(&tx, d, &self.owner, &h.run)?;
         ensure!(
             claim.claimed && claim.data == h.data && claim.run.attempt_fence == h.run.attempt_fence,
             Refusal::Stale
@@ -298,11 +397,9 @@ impl Worker {
         // the authority check and the irreversible write.
         // The guard is still waiting for permission to deliver any input.
         let tx = db.0.transaction()?;
-        let current = self.require(&tx)?;
+        let (_, live) = fenced(&tx, d, &self.owner, &claim.run)?;
         let mode: String = tx.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
         ensure!(mode == "delete", Refusal::Store);
-        require_current(&tx, &claim.run, &d.id.revision_id).context(Refusal::Stale)?;
-        let live = checked_for(&tx, d, name, &current)?;
         ensure!(
             matches!(live.run.phase, Phase::Started)
                 && live.data == claim.data
@@ -315,43 +412,6 @@ impl Worker {
         Ok(Work::Attempt(Box::new(Session { run: claim.run }), start))
     }
 
-    fn settle(
-        &self,
-        db: &mut Ledger,
-        run: &Run,
-        report: &Submission,
-        proof: Option<(&[u8], &Value)>,
-    ) -> Result<History> {
-        let tx = db.0.transaction_with_behavior(Immediate)?;
-        self.require(&tx)?;
-        require_current(&tx, run, &db.1.revision_id).context(Refusal::Stale)?;
-        let mut h = checked(&tx, &self.stage.descriptor, run.name())?;
-        ensure!(
-            run.epoch == self.epoch()
-                && h.run.epoch == self.epoch()
-                && h.run.request == run.request
-                && h.run.seq == run.seq
-                && h.run.cursor == run.cursor
-                && matches!(h.run.phase, Phase::Started)
-                && h.run.attempt_id().as_ref() == Some(&report.attempt)
-                && h.run.generation == report.generation
-                && h.run.attempt_fence.as_ref() == Some(&report.fence),
-            Refusal::Stale
-        );
-        match proof {
-            Some((bytes, exit)) => h.publish(
-                &tx,
-                Change::Settle { exit: exit.clone() },
-                bytes,
-                self.epoch(),
-                now()?,
-            )?,
-            None => h.publish(&tx, Change::Abandon, &[], self.epoch(), now()?)?,
-        }
-        commit(tx, &db.1, Some(&h))?;
-        Ok(h)
-    }
-
     pub fn finish(
         &self,
         db: &mut Ledger,
@@ -359,10 +419,22 @@ impl Worker {
         session: &Session,
         event: Option<Event>,
     ) -> Result<()> {
+        let d = &self.stage.descriptor;
         let run = &session.run;
         let report = Submission::for_run(run)?;
+        let path = self
+            .directory
+            .join(crate::native::transcript_name(&report.fence));
+        let receipt = path.with_extension("exit");
         let Some(event) = event else {
-            self.settle(db, run, &report, None)?;
+            settle(db, d, &self.owner, run, &report, None)?;
+            // This launch has already reaped its guard. Frames without a
+            // synced receipt can never prove a clean exit, so nobody can
+            // use them. A late or unconfirmed pair stays as evidence.
+            if !receipt.try_exists()? {
+                runner.committed(&report.fence);
+                ensure!(!path.try_exists()?, Refusal::Io);
+            }
             return Ok(());
         };
         let (bytes, exit) = self.handoff.take()?;
@@ -384,43 +456,7 @@ impl Worker {
                 &[],
             )?;
             if let Some(inject) = control::injection() {
-                // Change a single expected binding for one real writer call.
-                // In particular, leave the run, token and live authority
-                // untouched when challenging the epoch or private session.
-                let mut writer = self.clone();
-                let mut expected = run.clone();
-                let mut stale = Submission::for_run(run)?;
-                match inject.as_str() {
-                    "stale-epoch" => writer.owner.row.epoch -= 1,
-                    "stale-session" => {
-                        let token = writer.owner.session.as_mut().context("missing session")?;
-                        let digit = if token.starts_with('0') { "1" } else { "0" };
-                        token.replace_range(..1, digit);
-                    }
-                    "stale-head" => {
-                        expected.seq = expected.seq.checked_sub(1).context("missing prior head")?;
-                    }
-                    "stale-fence" => stale.fence.push('x'),
-                    "stale-attempt" => {
-                        stale.attempt = ids::repeated_attempt(
-                            &run.request.run_id,
-                            run.start_frame()?["invocationId"]
-                                .as_str()
-                                .context("missing invocation")?,
-                            stale.generation + 1,
-                        )
-                    }
-                    "stale-generation" => stale.generation += 1,
-                    _ => bail!(Refusal::Io),
-                }
-                let rejected = writer
-                    .settle(db, &expected, &stale, proof)
-                    .err()
-                    .context("stale report accepted")?;
-                ensure!(
-                    matches!(rejected.downcast_ref::<Refusal>(), Some(Refusal::Stale)),
-                    Refusal::Io
-                );
+                challenge(db, d, &self.owner, run, &inject, proof)?;
                 control::hit(
                     "stale-rejected",
                     &run.request.run_id,
@@ -431,7 +467,7 @@ impl Worker {
                 )?;
             }
         }
-        let settled = self.settle(db, run, &report, proof)?;
+        let settled = settle(db, d, &self.owner, run, &report, proof)?;
         #[cfg(all(feature = "portable-test", debug_assertions))]
         let capture = control::hit(
             "capture-before-cleanup",
@@ -445,13 +481,7 @@ impl Worker {
             &bytes,
         );
         runner.committed(&report.fence);
-        let path = self
-            .directory
-            .join(crate::native::transcript_name(&report.fence));
-        ensure!(
-            !path.try_exists()? && !path.with_extension("exit").try_exists()?,
-            Refusal::Io
-        );
+        ensure!(!path.try_exists()? && !receipt.try_exists()?, Refusal::Io);
         #[cfg(all(feature = "portable-test", debug_assertions))]
         {
             capture?;

@@ -144,6 +144,19 @@ admission seal, a missing run, missing projection or malformed history
 returns `6 INTEGRITY`. An ordinary read of an absent run returns
 `3 NOT_FOUND`. Never resubmit an ambiguous transaction during readback.
 
+`4 STALE_EPOCH` needs a completed comparison against a readable authority
+row or a verified run. `Authority::read` and `require_fence` classify a
+failed read themselves: unavailable storage is `6 IO`; `SQLITE_CORRUPT`,
+`SQLITE_NOTADB`, a negative epoch or a damaged run is `6 INTEGRITY`. The
+final `diagnostic` applies the same rule to an unclassified query. Never
+attach `Refusal::Stale` as context to a query. The stale-binding cuts count
+a rejection only when that comparison is its root cause.
+
+Each authored value has 64 levels to itself, so portable `error.details`
+can use all 64. The embedded resident also counts the `error` wrapper and
+stops at 63. Keep that limit: after a rollback, an earlier build must still
+accept the evidence this one retained.
+
 `ledger/portable/root.rs` checks the whole binding and takes a locked
 read-only SQLite snapshot. Recheck a deleted and republished journal;
 refuse links, bad modes and incompatible stores with `5 WRONG_STORE`.

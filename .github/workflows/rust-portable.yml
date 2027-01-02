@@ -96,16 +96,15 @@ jobs:
           cargo clippy --locked -p wharfie-resident --features portable-test --all-targets -- -D warnings
           cargo clippy --locked -p wharfie-resident --features portable --all-targets -- -D warnings
       # Draft integration preflight. Use only the checked-out driver and
-      # witness. The joint gate owns the other engine and foreign fixtures;
-      # keep the driver's missing-cell report and failure without them.
+      # witness. The joint gate owns the other engine and foreign fixtures,
+      # so the judge must still refuse each build. Accept only that refusal.
       - name: Drive both Rust builds with the integrated independent judge
-        if: ${{ !cancelled() && steps.builds.outcome == 'success' && github.head_ref == 'dual/493-rust-portable' }}
+        if: ${{ !cancelled() && steps.builds.outcome == 'success' && (github.event_name != 'push' || github.ref == 'refs/heads/master') }}
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
           git diff --exit-code HEAD -- conformance/v1 sdk/rust
           sha256sum --strict --quiet --check "$RUNNER_TEMP/locks/"{runtime,loader}.lock
-          echo 'Preflight without #500 root inputs: first-use-race, other-engine, legacy-node, legacy-cargo, other-schema and partial-marker are unavailable on each build.'
           target="$GITHUB_WORKSPACE/sdk/rust/target"
           common=(
             --engine rust --schema rust-portable-1
@@ -114,16 +113,17 @@ jobs:
             --runtime-lock "$RUNNER_TEMP/locks/runtime.lock"
             --loader-lock "$RUNNER_TEMP/locks/loader.lock"
           )
-          instrumented=0
-          release=0
-          python3 -B conformance/v1/driver/run.py engine "${common[@]}" \
-            --program "$target/debug/wharfie-portable" \
-            --verifier "$target/debug/portable-verifier" \
-            --probe "$target/debug/portable-probe" || instrumented=$?
-          python3 -B conformance/v1/driver/run.py engine "${common[@]}" \
-            --program "$target/release/wharfie-portable" --release || release=$?
-          echo "Independent judge exits: instrumented=$instrumented release=$release"
-          test "$instrumented" = 0 && test "$release" = 0
+          failed=0
+          judge() {
+            local mode="$1" report="$RUNNER_TEMP/rust-$1.jsonl" status=0
+            shift
+            python3 -B conformance/v1/driver/run.py engine "${common[@]}" "$@" | tee "$report" || status=$?
+            python3 -B conformance/v1/driver/preflight.py "$report" "$status" "$mode"
+          }
+          judge instrumented --program "$target/debug/wharfie-portable" \
+            --verifier "$target/debug/portable-verifier" --probe "$target/debug/portable-probe" || failed=1
+          judge release --program "$target/release/wharfie-portable" --release || failed=1
+          test "$failed" = 0
       - name: Check formatting
         if: always()
         working-directory: sdk/rust

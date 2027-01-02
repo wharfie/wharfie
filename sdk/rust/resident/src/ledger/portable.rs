@@ -33,16 +33,40 @@ struct Authority {
 
 impl Authority {
     fn read(db: &Connection, id: &Identity) -> Result<Self> {
-        root::check(db, id)?;
-        let row = admission::read_authority(db)?;
+        // A readable row of another owner is still a foreign store. Past
+        // that, this root is ours: bytes that SQLite or we cannot accept
+        // are damage, unless the storage itself was unavailable.
+        root::check(db, id).map_err(|error| {
+            if error.is::<Refusal>() {
+                error
+            } else {
+                history_error(error)
+            }
+        })?;
+        let row = admission::read_authority(db).map_err(history_error)?;
         ensure!(
             row.epoch <= codec::MAX as i64 && (row.epoch != 0 || row.is_idle()),
             Refusal::Integrity
         );
-        let session = db.query_row("SELECT session FROM authority WHERE slot=1", [], |r| {
-            r.get(0)
-        })?;
+        let session = db
+            .query_row("SELECT session FROM authority WHERE slot=1", [], |r| {
+                r.get(0)
+            })
+            .map_err(|error| history_error(error.into()))?;
         Ok(Self { row, session })
+    }
+
+    // Compare the live row with the one this worker acquired. Failing to
+    // read it is not evidence that somebody replaced it.
+    fn require(&self, db: &Connection, id: &Identity) -> Result<Self> {
+        let actual = Self::read(db, id)?;
+        ensure!(
+            actual.row.epoch == self.row.epoch
+                && actual.session == self.session
+                && matches!(actual.row.mode.as_str(), "RUNNING" | "DRAINING"),
+            Refusal::Stale
+        );
+        Ok(actual)
     }
 
     fn public(&self) -> Value {
@@ -394,6 +418,13 @@ fn load_for(
         owner.check_history(h)?;
     }
     Ok(history)
+}
+
+// Only a completed comparison can show that this run was superseded.
+fn require_fence(db: &Connection, run: &Run, id: &Identity) -> Result<()> {
+    let current = is_current(db, run, &id.revision_id).map_err(history_error)?;
+    ensure!(current, Refusal::Stale);
+    Ok(())
 }
 
 pub(crate) fn admit(
