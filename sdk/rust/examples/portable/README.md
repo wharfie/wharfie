@@ -81,7 +81,8 @@ recorded=$(mktemp -d)
 (cd sdk/rust/examples/portable && cargo build --locked --release --target-dir "$recorded")
 digest() { sha256sum < "$recorded/release/$1" | cut -d' ' -f1; }
 programs=$(mktemp -d)
-install -m 0755 sdk/rust/examples/portable/target/release/{declare,handler} "$programs"
+install -m 0755 sdk/rust/examples/portable/target/release/declare \
+  sdk/rust/examples/portable/target/release/handler "$programs"
 python3 -ISB conformance/v1/sdk/kit.py check --sdk rust \
   --suite-sha256 "$(cat conformance/v1/sdk/suite.sha256)" \
   --compiler "$programs/declare" --compiler-sha256 "$(digest declare)" \
