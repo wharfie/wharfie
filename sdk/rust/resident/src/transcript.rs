@@ -23,6 +23,23 @@ pub(crate) enum Budget {
     },
 }
 
+impl Budget {
+    // The released resident counts the protocol's own wrapper, leaving 63
+    // levels for details. Keep that: after a rollback an earlier build has
+    // to verify the same retained evidence again to load its run. The
+    // portable contract instead bounds each authored value by itself.
+    fn check_error(self, error: &Value) -> Result<()> {
+        match self {
+            Self::Embedded => check_depth(error),
+            #[cfg(all(feature = "portable", target_os = "linux"))]
+            Self::Framed { .. } => match error.as_object() {
+                Some(members) => members.values().try_for_each(check_depth),
+                None => check_depth(error),
+            },
+        }
+    }
+}
+
 fn check_size(frames: &[Value], budget: Budget) -> Result<()> {
     ensure!(!frames.is_empty(), "missing activity terminal");
     match budget {
@@ -85,13 +102,16 @@ struct ActivityError {
     details: serde_json::Map<String, Value>,
 }
 
-fn component(raw: Value, attempt_id: &str, sequence: usize) -> Result<Payload> {
+fn component(raw: Value, attempt_id: &str, sequence: usize, budget: Budget) -> Result<Payload> {
     // These values can be authored by the handler, independent of the
     // admitted input. Check them before accepting a log prefix or terminal.
-    for key in ["fields", "result", "error"] {
+    for key in ["fields", "result"] {
         if let Some(value) = raw.get(key) {
             check_depth(value)?;
         }
+    }
+    if let Some(error) = raw.get("error") {
+        budget.check_error(error)?;
     }
     let frame: ComponentFrame = serde_json::from_value(raw)?;
     ensure!(
@@ -116,7 +136,7 @@ fn component(raw: Value, attempt_id: &str, sequence: usize) -> Result<Payload> {
 pub fn verify_log(raw: &Value, attempt_id: &str, sequence: usize) -> Result<()> {
     ensure!(
         matches!(
-            component(raw.clone(), attempt_id, sequence)?,
+            component(raw.clone(), attempt_id, sequence, Budget::Embedded)?,
             Payload::Log(_)
         ),
         "expected a log before the effect request"
@@ -126,7 +146,12 @@ pub fn verify_log(raw: &Value, attempt_id: &str, sequence: usize) -> Result<()> 
 
 #[cfg(all(feature = "portable", target_os = "linux"))]
 pub(crate) fn verify_component(raw: &Value, attempt_id: &str, sequence: usize) -> Result<()> {
-    component(raw.clone(), attempt_id, sequence).map(drop)
+    // The live parser keeps its own running totals.
+    let budget = Budget::Framed {
+        raw_bytes: 0,
+        canonical_logs: 0,
+    };
+    component(raw.clone(), attempt_id, sequence, budget).map(drop)
 }
 
 fn check_effect_input_depth(input: &Value) -> Result<()> {
@@ -238,7 +263,7 @@ pub(crate) fn verify_records(start: &Value, frames: &[Value], budget: Budget) ->
             next_sequence += 1;
             continue;
         }
-        let payload = component(raw.clone(), attempt_id, next_sequence)?;
+        let payload = component(raw.clone(), attempt_id, next_sequence, budget)?;
         next_sequence += 1;
         match payload {
             Payload::Log(_) if pending.is_none() => {}
@@ -398,7 +423,7 @@ fn settle(
             prefix_logs += 1;
         }
         let terminal = index + 1 == count && answered == exchanges.len();
-        match component(raw, attempt_id, sequence)? {
+        match component(raw, attempt_id, sequence, budget)? {
             Payload::Log(log) => logs.push(log),
             Payload::Completed { result } if terminal => {
                 return Ok(Event::Completed { result, logs });
@@ -502,6 +527,92 @@ mod tests {
                 parse(json!([log, invalid])).is_err(),
                 "accepted invalid {key}"
             );
+        }
+        Ok(())
+    }
+
+    // An object nested to exactly this many levels, itself included.
+    fn nested(levels: usize) -> Value {
+        (1..levels).fold(json!({}), |inner, _| json!({"next": inner}))
+    }
+
+    fn depth_probe(kind: &str, levels: usize) -> Value {
+        let mut frame = json!({
+            "protocol": "wharfie.activity", "protocolVersion": 1, "attemptId": "a",
+            "sequence": 1, "type": kind,
+        });
+        match kind {
+            "log" => {
+                frame["level"] = json!("info");
+                frame["message"] = json!("");
+                frame["fields"] = nested(levels);
+            }
+            "completed" => {
+                frame["result"] = nested(levels);
+            }
+            _ => {
+                frame["error"] = json!({"code": "probe", "name": "Probe", "message": "failed"});
+                frame["error"]["details"] = nested(levels);
+            }
+        }
+        frame
+    }
+
+    const ERRORS: [&str; 4] = [
+        "failed",
+        "protocol-failed",
+        "cancelled",
+        "deadline-exceeded",
+    ];
+
+    #[test]
+    fn the_released_resident_still_counts_the_error_wrapper() -> Result<()> {
+        let start = json!({
+            "protocol": "wharfie.activity", "protocolVersion": 1, "type": "start",
+            "attemptId": "a", "invocationId": "wfi_step", "deadlineUnixMs": 1,
+        });
+        // Live settlement, a loose transcript and retained evidence agree.
+        let accepted = |frame: Value| {
+            let evidence = json!({"start": start, "frames": [start, frame], "terminal": frame,
+                "status": frame["type"]});
+            let results = [
+                outcome(&start, vec![frame.clone()], &[]).is_ok(),
+                verify_evidence(&start, &[frame]).is_ok(),
+                recovered(&start, &evidence, &[]).is_ok(),
+            ];
+            assert!(results.iter().all(|ok| *ok == results[0]));
+            results[0]
+        };
+        for kind in ERRORS {
+            assert!(accepted(depth_probe(kind, 63)), "{kind}");
+            assert!(!accepted(depth_probe(kind, 64)), "{kind}");
+        }
+        assert!(accepted(depth_probe("completed", 64)));
+        assert!(!accepted(depth_probe("completed", 65)));
+        verify_log(&depth_probe("log", 64), "a", 1)?;
+        assert!(verify_log(&depth_probe("log", 65), "a", 1).is_err());
+        Ok(())
+    }
+
+    #[cfg(all(feature = "portable", target_os = "linux"))]
+    #[test]
+    fn portable_error_details_have_the_whole_authored_depth() -> Result<()> {
+        for kind in ["log", "completed"].into_iter().chain(ERRORS) {
+            verify_component(&depth_probe(kind, 64), "a", 1)?;
+            let error = verify_component(&depth_probe(kind, 65), "a", 1).unwrap_err();
+            let reason = error.to_string();
+            assert_eq!(reason, "payload exceeds 64 levels of nesting", "{kind}");
+        }
+        // Only the accepted depth of details changes, not the error's shape.
+        for (key, value) in [
+            ("code", json!(["probe"])),
+            ("message", nested(64)),
+            ("extra", nested(1)),
+            ("details", json!([])),
+        ] {
+            let mut frame = depth_probe("failed", 64);
+            frame["error"][key] = value;
+            assert!(verify_component(&frame, "a", 1).is_err(), "{key}");
         }
         Ok(())
     }

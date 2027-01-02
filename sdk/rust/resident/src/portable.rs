@@ -67,10 +67,20 @@ impl fmt::Display for Refusal {
 impl std::error::Error for Refusal {}
 
 pub(crate) fn diagnostic(error: &anyhow::Error) -> (u8, &'static str) {
-    error
-        .downcast_ref::<Refusal>()
-        .copied()
-        .unwrap_or(Refusal::Io)
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    let refusal = error.downcast_ref::<Refusal>().copied();
+    refusal
+        .unwrap_or_else(|| {
+            // The probe has already refused every foreign or unreadable root.
+            // Damage that a later query finds is in a store we own.
+            let code = error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error_code);
+            match code {
+                Some(DatabaseCorrupt | NotADatabase) => Refusal::Integrity,
+                _ => Refusal::Io,
+            }
+        })
         .status()
 }
 
