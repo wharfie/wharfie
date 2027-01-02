@@ -50,10 +50,31 @@ priv struct Launch {
     until: i64
 }
 
+// A shutdown can signal every process at once. The guard still has to stop
+// the handler and keep its evidence, also when the owner is already gone.
+priv fn outlast() -> bool needs { Os } {
+    let signals: Vec<i32> = [1, 2, 3, 10, 12, 15] // HUP, INT, QUIT, USR1, USR2, TERM
+    for i in 0..signals.len() {
+        if Os.disposition(signals[i], 1) != 0 { return false }
+    }
+    true
+}
+
+// Every signal but KILL and STOP. An ignored signal survives exec, whether
+// this guard ignored it or whoever started the worker did.
+priv fn defaults() -> bool needs { Os } {
+    let sig: i32 = 64
+    while sig > 0 {
+        if sig != 9 && sig != 19 && Os.disposition(sig, 0) != 0 { return false }
+        sig -= 1
+    }
+    true
+}
+
 priv fn configure() -> Launch needs { Os, stage.Files } fails { stage.Error } {
     let _ = Os.umask(63)
     if Os.disposition(17, 0) != 0 || Os.disposition(13, 1) != 0 ||
-        Os.subreaper(1) != 0 || !private_dir(DIR) || !private_dir(SPOOL) ||
+        !outlast() || Os.subreaper(1) != 0 || !private_dir(DIR) || !private_dir(SPOOL) ||
         Os.fcntl(CONFIG, GET_SEALS, 0) != SEALED || Os.fcntl(IMAGE, GET_SEALS, 0) != SEALED ||
         Os.fcntl(START, GET_SEALS, 0) != 0 { fail io() }
     let v = codec.decode(read_file(CONFIG, 65536)?) ?? fail io()
@@ -74,8 +95,7 @@ priv fn activity(options: Launch, input: i32, output: i32, end: i64) needs { Os,
         Os.dup2(input, 0) != 0 || Os.dup2(output, 1) != 1 ||
         !fresh(DIR, SCRATCH, end) ||
         Os.close_range(3, 5, 0) != 0 || Os.close_range(7, std.u32.MAX, 0) != 0 ||
-        Os.fcntl(IMAGE, 2, 1) != 0 || Os.disposition(13, 0) != 0 ||
-        Os.disposition(15, 0) != 0 || Os.unblock() != 0 || !before(end) ||
+        Os.fcntl(IMAGE, 2, 1) != 0 || !defaults() || Os.unblock() != 0 || !before(end) ||
         Os.seek(IMAGE, ENTERED, 0) != ENTERED { return }
     let _ = Os.image(IMAGE, options.path, "WHARFIE_NATIVE_MODE=activity\u{0}", options.setting, 4096)
     let _ = Os.seek(IMAGE, 0, 0)

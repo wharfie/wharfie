@@ -108,8 +108,13 @@ int64_t wf_guard_now(void) {
     return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
 
+// The raw call also reaches the two signals that glibc keeps for itself.
 int wf_guard_disposition(int sig, int ignore) {
-    return signal(sig, ignore ? SIG_IGN : SIG_DFL) == SIG_ERR ? -errno : 0;
+    const struct {
+        void (*handler)(int);
+        unsigned long flags, restorer, mask;
+    } action = {.handler = ignore ? SIG_IGN : SIG_DFL};
+    return syscall(SYS_rt_sigaction, sig, &action, NULL, sizeof(action.mask)) < 0 ? -errno : 0;
 }
 
 int wf_guard_unblock(void) {
