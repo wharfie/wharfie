@@ -3,13 +3,11 @@
 //!
 //! The SDK kit runs `declare m1` or `declare local`, and sends the contract
 //! fields to replace on stdin.
-use std::collections::BTreeMap;
 use std::env;
 use std::error::Error;
 use std::io;
 use std::process::ExitCode;
 
-use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use wharfie_app::portable::{self, Application, Input, Step, Workflow};
 
@@ -99,11 +97,20 @@ fn example() -> (Application, Map<String, Value>) {
 
 /// Replace whole fields, and leave every check to the SDK. The text stays as
 /// it was written, because reading a number here could round it.
-fn replace(contract: &Value, changes: &str) -> Result<Vec<u8>, serde_json::Error> {
-    type Fields = BTreeMap<String, Box<RawValue>>;
-    let mut fields: Fields = serde_json::from_str(&contract.to_string())?;
-    fields.extend(serde_json::from_str::<Fields>(changes)?);
-    serde_json::to_vec(&fields)
+fn replace(contract: Value, changes: &str) -> Result<String, serde_json::Error> {
+    // Only the names matter here. The SDK reads the values from the text.
+    let replaced: Map<String, Value> = serde_json::from_str(changes)?;
+    let mut kept: Map<String, Value> = serde_json::from_value(contract)?;
+    kept.retain(|name, _| !replaced.contains_key(name));
+    let comma = if kept.is_empty() || replaced.is_empty() {
+        ""
+    } else {
+        ","
+    };
+    // Both are objects. Join their members inside one pair of braces.
+    let kept = Value::from(kept).to_string();
+    let changes = changes.trim();
+    Ok(format!("{}{comma}{}", &kept[..kept.len() - 1], &changes[1..]))
 }
 
 fn declare() -> Result<Value, Box<dyn Error>> {
@@ -114,8 +121,8 @@ fn declare() -> Result<Value, Box<dyn Error>> {
         _ => return Err("expected m1 or local".into()),
     };
     let changes = io::read_to_string(io::stdin())?;
-    let contract = replace(&app.contract(&fixed)?, &changes)?;
-    let app = Application::from_contract(&contract, &fixed)?;
+    let contract = replace(app.contract(&fixed)?, &changes)?;
+    let app = Application::from_contract(contract.as_bytes(), &fixed)?;
     if profile == "m1" {
         return Ok(app.descriptor()?);
     }

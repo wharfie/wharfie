@@ -21,7 +21,8 @@ path = "src/declare.rs"
 # `--terminate` sends this program a signal.
 rustix = { version = "1", features = ["process"] }
 serde = { version = "1", features = ["derive"] }
-# raw_value: `declare` replaces fields without rewriting their numbers.
-serde_json = { version = "1", features = ["raw_value"] }
+# Don't add `raw_value` for `declare`. Cargo would enable it for the handler too,
+# where serde_json then reads an object with one private key as other JSON.
+serde_json = "1"
 sha2 = "0.10"
 wharfie-app = { path = "../.." }
