@@ -303,9 +303,9 @@ between poll and fire cannot fire early, and the next poll still proceeds.
 With the clock behind a fire, poll offers another run's work, or nothing.
 Claim and start leave the database bytes alone. The same ticket then starts
 with a later sample, using its first guard or, during a drain, a
-replacement. A takeover still fences it. Replay refuses a STARTED event from before the fire even
-with a matching seal. It accepts such a CLAIMED event, which an earlier
-store can hold.
+replacement. A takeover still fences it. Replay refuses a STARTED event
+from before the fire even with a matching seal. It accepts such a CLAIMED
+event, which an earlier store can hold.
 
 Altered calls isolate one check each: a single field of a polled timer
 candidate, the start on a ticket at release and at settlement, or a caller
@@ -341,6 +341,12 @@ Twenty-two other builds each removed or changed one timer, candidate,
 ticket, evidence, row, spool or journal guard. Two source edits bypassed
 checked entry. The intended control failed for every one. They ran from a
 temporary branch.
+
+[A second set](https://github.com/wharfie/wharfie/actions/runs/53310117734)
+covers the request limit, selection order and clock checks added since.
+Library `cfe0b5b6` with the same ledger passed all 130 controls. Sixteen
+other builds each removed or changed one of the new checks, and every
+intended control failed. The first set was not repeated on this library.
 
 At `93843322` the [integrated run](https://github.com/wharfie/wharfie/actions/runs/53213328716/job/164786998798)
 checked the updated guard and M6 ledger, including recovery after denied
