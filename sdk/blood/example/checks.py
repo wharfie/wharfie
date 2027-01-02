@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -66,6 +67,10 @@ def record(sequence, kind, **fields):
     } | fields
 
 
+def log_size(sequence, message):
+    return len(encode(record(sequence, "log", level="info", message=message, fields={})))
+
+
 CANCEL = encode(PROTOCOL | {
     "type": "cancel", "attemptId": IDS["attemptId"],
     "reason": {"code": "stop", "name": "Stop", "message": "stop", "details": {}},
@@ -78,6 +83,8 @@ def records(output):
         size = int.from_bytes(output[:4], "big")
         body, output = output[4:4 + size], output[4 + size:]
         try:
+            if len(body) < size:
+                raise ValueError("The frame was cut off.")
             found.append(json.loads(body))
         except ValueError:
             return [*found, {"type": "garbage"}]
@@ -92,44 +99,70 @@ def asleep_behind_a_page(job):
     return unread == PAGE and state == "S"
 
 
-def attempt(program, sent, later=b"", at=0, args=(), blocked=False, **settings):
+def attempt(program, sent, later=b"", at=0, args=(), blocked=False, reset=False, **settings):
     """Return the exit status and every record. Stdin stays open through the exit. `later` goes out
-    in one write once the first record arrives, but not before the time `at`. With `blocked`, stdout
-    has room for one page, the program must fill it, and nothing is read until `later` is out."""
+    in one write once the log `ready` arrives, but not before the time `at`. With `blocked`, stdout
+    has room for one page, the program must fill it, and nothing is read until `later` is out. With
+    `reset` as well, the program's next read of stdin fails instead."""
+    host, stdin = socket.socketpair() if reset else (None, subprocess.PIPE)
     with tempfile.TemporaryDirectory() as witness:
         env = {"WHARFIE_NATIVE_MODE": "activity", "WHARFIE_SETTING_WITNESS": witness} | settings
         with subprocess.Popen([PROGRAMS / program, *args], env=env, bufsize=0, cwd=witness,
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              start_new_session=True) as job:
+                              stdin=stdin, stdout=subprocess.PIPE, start_new_session=True) as job:
             watchdog = Timer(10, os.killpg, (job.pid, signal.SIGKILL))
             watchdog.start()
-            # Room for any `later`, so the program finds all of it at once.
-            fcntl.fcntl(job.stdin, fcntl.F_SETPIPE_SZ, LIMIT)
-            output = b""
-            if blocked:
-                fcntl.fcntl(job.stdout, fcntl.F_SETPIPE_SZ, PAGE)
+            stdout = open(job.stdout.fileno(), "rb", closefd=False)
+            output = body = b""
+            if not reset:
+                # Room for a cancel and more, so the program finds all of it at once.
+                fcntl.fcntl(job.stdin, fcntl.F_SETPIPE_SZ, LIMIT)
+            if blocked and fcntl.fcntl(job.stdout, fcntl.F_SETPIPE_SZ, PAGE) != PAGE:
+                raise RuntimeError("Stdout has room for more than a page.")
             try:
-                job.stdin.write(sent)
-                if blocked:
-                    while job.poll() is None and not asleep_behind_a_page(job):
-                        time.sleep(0.01)
-                elif later:
-                    output = job.stdout.read(4)
+                if reset:
+                    host.sendall(sent)
+                else:
+                    job.stdin.write(sent)
+                while blocked and not asleep_behind_a_page(job):
+                    if job.poll() is not None:
+                        raise RuntimeError(f"{program} ended before it waited for room.")
+                    time.sleep(0.01)
+                while later and not blocked and b'"ready"' not in body:
+                    prefix = stdout.read(4)
+                    body = stdout.read(int.from_bytes(prefix, "big"))
+                    output += prefix + body
+                    if not body:
+                        break  # It ended.
                 if blocked or later:
                     time.sleep(max(0, at - time.time()))
+                if reset:
+                    # Linux reports an error to the peer of a socket that closes with unread data.
+                    stdin.send(b"unread")
+                    host.close()
+                    stdin.close()
+                elif later:
                     job.stdin.write(later)
             except BrokenPipeError:
                 pass  # It refused without reading.
-            output += job.stdout.read()
+            output += stdout.read()
             status = job.wait()
             watchdog.cancel()
     return status, records(output)
 
 
 def said(answer):
-    """Shorten each record to its log message or its type."""
+    """Shorten each record to its log message or its type, or to its number if those aren't 1, 2 and
+    so on."""
     status, found = answer
+    numbers = [one.get("sequence") for one in found]
+    if numbers != list(range(1, len(found) + 1)):
+        return status, numbers
     return status, [one.get("message", one["type"]) for one in found]
+
+
+def order(answer):
+    status, found = answer
+    return status, [(one["type"], one.get("sequence")) for one in found]
 
 
 def milliseconds(seconds):
@@ -137,14 +170,31 @@ def milliseconds(seconds):
 
 
 def interruptions():
-    def late(**control):
-        due = time.time() + 1
-        request = frame(start("late", None, deadlineUnixMs=milliseconds(due)))
-        return said(attempt("misuse", request, at=due + 0.3, **control))
+    def late(*sizes, seconds=1, **control):
+        due = time.time() + seconds
+        request = frame(start("late", [*sizes], deadlineUnixMs=milliseconds(due)))
+        return attempt("misuse", request, at=due + 0.3, **control)
 
-    expect("log-after-expiry", late(), (0, ["ready", "deadline-exceeded"]))
+    def fault(**control):
+        request = frame(start("fault", None, deadlineUnixMs=milliseconds(time.time() + 1)))
+        return said(attempt("misuse", request, **control))
+
+    expect("log-after-expiry", said(late(0)), (0, ["ready", "deadline-exceeded"]))
     # The host accepted this cancel in time, but it arrives after the SDK has seen the deadline.
-    expect("cancel-after-expiry", late(later=frame(CANCEL)), (0, ["ready", "cleanup", "cancelled"]))
+    expect("cancel-after-expiry", said(late(0, later=frame(CANCEL))),
+           (0, ["ready", "cleanup", "cancelled"]))
+    expect("invalid-after-expiry", said(late(0, later=frame(b"{}"))),
+           (0, ["ready", "protocol-failed"]))
+    # The cleanup log is the 256th and fills the 8 MiB exactly, so the log that was dropped before
+    # it can't have counted for either.
+    sizes = [LIMIT - log_size(1, "")] * 7 + [0] * 247
+    sent = sum(log_size(i + 1, "") + size for i, size in enumerate(sizes)) + log_size(255, "ready")
+    sizes.append(8 * LIMIT - sent - log_size(256, "cleanup"))
+    expect("dropped-log", order(late(*sizes, seconds=3, later=frame(CANCEL))),
+           (0, [*(("log", i) for i in range(1, 257)), ("cancelled", 257)]))
+    # The activity breaks the protocol before the deadline and returns after it.
+    expect("fault-at-deadline", fault(), (0, ["ready", "deadline-exceeded"]))
+    expect("fault-then-cancel", fault(later=frame(CANCEL)), (0, ["ready", "protocol-failed"]))
     # One write, so the SDK has the partial cancel before the activity returns.
     expect("partial-cancel-at-result",
            said(attempt("handler", frame(start("echo", 0)) + frame(CANCEL)[:-1])),
@@ -158,29 +208,33 @@ def interruptions():
 
 
 def blocked():
-    def texts(*values, later=b"", **fields):
+    def texts(*values, later=b"", reset=False, **fields):
         at = fields["deadlineUnixMs"] / 1000 + 0.1 if fields else 0
         request = frame(start("texts", values, **fields))
-        return attempt("misuse", request, later, at, blocked=True)
-
-    def order(answer):
-        status, found = answer
-        return status, [(one["type"], one.get("sequence")) for one in found]
+        return attempt("misuse", request, later, at, blocked=True, reset=reset)
 
     def soon():
         return milliseconds(time.time() + 2)
 
     # This log's frame is exactly one page, so stdout takes no byte of the next frame.
-    page = "x" * (PAGE - len(frame(encode(record(1, "log", level="info", message="", fields={})))))
+    page = "x" * (PAGE - 4 - log_size(1, ""))
     expect("blocked-result-cancel", order(texts(page, "result", later=frame(CANCEL))),
            (0, [("log", 1), ("cancelled", 2)]))
     expect("blocked-result-deadline", order(texts(page, "result", deadlineUnixMs=soon())),
            (0, [("log", 1), ("deadline-exceeded", 2)]))
     expect("blocked-log-deadline", order(texts(page, "late", "result", deadlineUnixMs=soon())),
            (0, [("log", 1), ("deadline-exceeded", 2)]))
-    # A page of this result is out before the cancel, so the rest must follow.
-    expect("started-result", texts("x" * 3 * PAGE, later=frame(CANCEL)),
-           (0, [record(1, "completed", result="x" * 3 * PAGE)]))
+    # More than stdin and the SDK hold together. The host can only finish if the SDK keeps reading.
+    oversized = frame(CANCEL.ljust(LIMIT)) + bytes(2 * LIMIT)
+    broken = (0, [("log", 1), ("protocol-failed", 2)])
+    expect("blocked-oversized-control", order(texts(page, "result", later=oversized)), broken)
+    expect("blocked-failed-read", order(texts(page, "result", reset=True)), broken)
+    # A page of this result is out before the host does anything, so the rest must follow.
+    for name, control in (("result", {"later": frame(CANCEL)}),
+                          ("oversized-control", {"later": oversized}),
+                          ("failed-read", {"reset": True})):
+        expect(f"started-{name}", texts("x" * 3 * PAGE, **control),
+               (0, [record(1, "completed", result="x" * 3 * PAGE)]))
 
 
 def process():
@@ -204,7 +258,7 @@ def limits():
         status, found = attempt("handler", frame(start("burst", {"logs": logs, "tail": tail})))
         return status, [one["type"] for one in found]
 
-    log = LIMIT - len(encode(record(1, "log", level="info", message="", fields={})))
+    log = LIMIT - log_size(1, "")
     result = LIMIT - len(encode(record(1, "completed", result="")))
     expect("log-count", burst([0] * 257), (0, ["log"] * 256 + ["protocol-failed"]))
     expect("log-total", burst([log] * 8 + [0]), (0, ["log"] * 8 + ["protocol-failed"]))

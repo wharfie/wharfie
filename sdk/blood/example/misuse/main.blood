@@ -62,7 +62,7 @@ priv fn delay(spelling: str) -> Option<std.json.Value> {
 
 priv fn activity() -> u8 needs { std.os.Libc, Shell, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     try {
-        wharfie.serve(["late", "stray", "texts"]) { call, mut attempt => try run(call, mut attempt) }?
+        wharfie.serve(["fault", "late", "stray", "texts"]) { call, mut attempt => try run(call, mut attempt) }?
         0
     } catch {
         wharfie.Invalid {} => 64
@@ -80,23 +80,46 @@ priv fn run(call: wharfie.Call, mut attempt: wharfie.Attempt) -> std.json.Value
         for i in 0..last { log(mut attempt, items[i].as_str() ?? "") }
         return items[last].clone()
     }
+    if call.activity == "late" { return late(call.input, mut attempt) }
     log(mut attempt, "ready")
+    if call.activity == "fault" {
+        // Break the protocol at once, but return much later.
+        attempt.log(.Info, "fault", .Null)
+        std.sys.Clock.sleep(std.time.millis(1500))
+        return .Null
+    }
     if call.activity == "stray" {
         let _ = try std.sys.Stdio.write_out("stray")
         // The cancel arrives during the sleep. The child must see neither it nor the SDK's pipes.
         let status = Shell.run(c"sleep 0.5; cat; echo stray; test ! -e /proc/self/fd/3")
         log(mut attempt, "child $status")
-        return .Null
     }
+    .Null
+}
+
+// Takes a list of sizes. Logs as many bytes for each but the last, then "ready". The last is for two
+// logs: one after the expiry, which the SDK must drop, and one after the cancel.
+priv fn late(input: std.json.Value, mut attempt: wharfie.Attempt) -> std.json.Value
+    needs { std.os.Libc, std.sys.Clock }
+{
+    let .List { items } = input.clone() else { return .Null }
+    let last = items.len() - 1
+    for i in 0..last { log(mut attempt, filler(items[i])) }
+    let tail = filler(items[last])
+    log(mut attempt, "ready")
     // Ignore the expiry for a second, in case a cancel was on its way.
     while attempt.wait(60000) is .None {}
-    log(mut attempt, "late")
+    log(mut attempt, "late$tail")
     for _ in 0..100 {
         if attempt.wait(0) is .Some(.Cancelled) { break }
         std.sys.Clock.sleep(std.time.millis(10))
     }
-    log(mut attempt, "cleanup")
+    log(mut attempt, "cleanup$tail")
     .Null
+}
+
+priv fn filler(size: std.json.Value) -> str {
+    std.text.repeat("x", size.as_u64() ?? 0)
 }
 
 priv fn log(mut attempt: wharfie.Attempt, message: str) needs { std.os.Libc, std.sys.Clock } {

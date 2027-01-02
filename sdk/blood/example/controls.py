@@ -18,24 +18,51 @@ PROGRAMS = {
 }
 ACTIVITY, APP, JSON = (f"wharfie/{name}.blood" for name in ("activity", "app", "json"))
 SHAPES = ("prefix", "short", "long", "alphabet")
+# The checks in which the SDK drops a log after the expiry.
+DROPPED = ["log-after-expiry", "cancel-after-expiry", "invalid-after-expiry", "dropped-log",
+           "blocked-log-deadline"]
+STOP = "if a.wait(0) is .Some(why) && why != .Cancelled { return }"
+RECHECK = f"    a.room()\n    {STOP}\n"
+COUNT = "        a.log_bytes += bytes.len() - PREFIX\n"
+FAILED_READ = "a.stopped = .Some(.Broken)\n                a.eof = true"
 
 # Name, file, text to take out, its replacement and the checks that must fail.
 CONTROLS = [
     ("late-cancel", ACTIVITY, "a.stopped is .Some(.Broken) { return }",
      "a.stopped is .Some(.Broken) || a.stopped is .Some(.Expired) { return }",
-     ["cancel-after-expiry"]),
+     ["cancel-after-expiry", "dropped-log"]),
+    ("host-fault", ACTIVITY, "a.stopped = .Some(if valid { .Cancelled } else { .Broken })",
+     "if valid { a.stopped = .Some(.Cancelled) } else { a.misused = true }",
+     ["invalid-after-expiry"]),
+    ("own-fault", ACTIVITY, "a.misused = true", "a.stopped = .Some(.Broken)",
+     ["fault-at-deadline"]),
+    ("fault-then-cancel", ACTIVITY,
+     "if a.misused && a.stopped is .Some(.Cancelled) { a.stopped = .Some(.Broken) }", "",
+     ["fault-then-cancel"]),
     ("partial-cancel", ACTIVITY, "if !attempt.inbox.is_empty() { stop = .Some(.Broken) }", "",
      ["partial-cancel-at-result"]),
     ("read-everything", ACTIVITY, "if a.stopped is .Some(.Broken) { return a.stopped }",
-     "if a.stopped is .Some(_) { return a.stopped }", ["cancel-then-extra"]),
-    ("expired-log", ACTIVITY, "if a.wait(0) is .Some(why) && why != .Cancelled { return }",
-     "let _ = a.wait(0)", ["log-after-expiry", "cancel-after-expiry", "blocked-log-deadline"]),
+     "if a.stopped is .Some(_) { return a.stopped }", ["cancel-then-extra", "fault-then-cancel"]),
+    ("expired-log", ACTIVITY, STOP, "let _ = a.wait(0)", DROPPED),
+    ("dropped-log-number", ACTIVITY, STOP,
+     STOP.replace("return", "\n        a.sequence += 1\n        return\n   "), DROPPED),
+    ("dropped-log-size", ACTIVITY, RECHECK + "    if built is .Some(bytes) {\n" + COUNT,
+     "    if built is .Some(bytes) {\n" + COUNT + "    }\n" + RECHECK
+     + "    if built is .Some(bytes) {\n", ["dropped-log"]),
     ("result-recheck", ACTIVITY, "attempt.room()", "",
-     ["blocked-result-cancel", "blocked-result-deadline"]),
+     ["blocked-result-cancel", "blocked-result-deadline", "blocked-oversized-control",
+      "blocked-failed-read"]),
     ("log-recheck", ACTIVITY, "a.room()\n    if a.wait(0)", "if a.wait(0)",
      ["blocked-log-deadline"]),
     ("started-frame", ACTIVITY, "if sent == bytes.len() { return }",
-     "if sent == bytes.len() || !a.inbox.is_empty() { return }", ["started-result"]),
+     "if sent == bytes.len() || !a.inbox.is_empty() { return }",
+     ["started-result", "started-oversized-control"]),
+    ("keep-reading", ACTIVITY, "if a.eof { -1 }",
+     "if a.eof || a.inbox.len() > PREFIX + MAX_BODY { -1 }",
+     ["blocked-oversized-control", "started-oversized-control"]),
+    ("failed-read", ACTIVITY, FAILED_READ, "retry(code)",
+     ["blocked-failed-read", "started-failed-read"]),
+    ("failed-read-as-end", ACTIVITY, FAILED_READ, "a.eof = true", ["blocked-failed-read"]),
     ("arguments", ACTIVITY, "if std.os.args_bytes().len() > 0 { fail Invalid {} }", "",
      ["arguments"]),
     ("old-clock", ACTIVITY, "std.num.max(std.sys.Clock.wall().ns, 0)", "std.sys.Clock.wall().ns",
