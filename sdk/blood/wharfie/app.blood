@@ -1,0 +1,268 @@
+/// Declarations. An App is plain data: building one runs no application code.
+namespace wharfie
+
+pub struct App {
+    pub id: str
+    /// Every activity the handler answers, in ascending order.
+    pub activities: Vec<str>
+    pub workflows: Vec<Workflow>
+}
+
+pub struct Workflow {
+    pub id: str
+    pub steps: Vec<Step>
+}
+
+/// M1 accepts activities without a timeout, and timers. `describe` refuses the rest.
+pub enum Step {
+    Activity { id: str, activity: str, input: Input, timeout_ms: Option<u64> }
+    Timer { id: str, delay_ms: u64 }
+    Signal { id: str }
+}
+
+pub enum Input {
+    WorkflowInput
+    StepOutput { step: str }
+    Literal { value: std.json.Value }
+}
+
+/// An activity step without a timeout.
+pub fn call(id: str, activity: str, move input: Input) -> Step {
+    .Activity { id: id.clone(), activity: activity.clone(), input: move input, timeout_ms: .None }
+}
+
+/// A JSON object of `members`. Encoding refuses a repeated key.
+pub fn object(move members: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    for (key, value) in move members {
+        keys.push(move key)
+        values.push(move value)
+    }
+    .Object { keys: move keys, values: move values }
+}
+
+pub fn list(move values: Vec<std.json.Value>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for value in move values { items.push(move value) }
+    .List { items: move items }
+}
+
+pub fn text(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+/// The contract members that the M1 profile fixes for every application.
+pub fn m1() -> std.json.Value fails { Invalid } {
+    decode(r#"{
+        "profile": "m1.timer.v1",
+        "capabilities": ["linear", "timer", "unsafe-activity"],
+        "operatorVersion": 1,
+        "processVersion": 1,
+        "protocolVersion": 1,
+        "roles": {"cli": "handler", "mapper": "handler", "activity": "handler"},
+        "interpreterPrefix": [],
+        "settings": ["WHARFIE_SETTING_WITNESS"]
+    }"#)?
+}
+
+/// The members of an M1 descriptor that an author decides. Packaging adds the engine, the input
+/// locks and the payload digests.
+pub fn describe(contract: std.json.Value) -> std.json.Value fails { Invalid } {
+    validate(contract, m1()?)?
+    object([
+        ("kind", text("wharfie.portable.descriptor")),
+        ("descriptorVersion", std.json.Value.from_u64(1)),
+        ("revisionScheme", text("wharfie:portable-revision:v1")),
+        ("contract", contract.clone()),
+    ])
+}
+
+/// Projects `app` onto JSON beside a profile's `fixed` members, without checking either.
+pub fn App.contract(app: App, fixed: std.json.Value) -> std.json.Value {
+    let members: Vec<(str, std.json.Value)> = []
+    if fixed is .Object { keys, values } {
+        for i in 0..keys.len() { members.push((keys[i].clone(), values[i].clone())) }
+    }
+    let workflows: Vec<(str, std.json.Value)> = []
+    for workflow in app.workflows {
+        let steps = list([step_json(step) for step in workflow.steps])
+        workflows.push((workflow.id.clone(), object([("steps", move steps)])))
+    }
+    members.push(("appId", text(app.id)))
+    members.push(("activities", list([text(name) for name in app.activities])))
+    members.push(("workflows", object(move workflows)))
+    object(move members)
+}
+
+priv fn step_json(step: Step) -> std.json.Value {
+    let members: Vec<(str, std.json.Value)> = []
+    match step {
+        .Activity { id, activity, input, timeout_ms } => {
+            members.push(("id", text(id)))
+            members.push(("kind", text("activity")))
+            members.push(("activity", text(activity)))
+            members.push(("input", input_json(input)))
+            if timeout_ms is .Some(ms) { members.push(("timeoutMs", std.json.Value.from_u64(ms))) }
+        }
+        .Timer { id, delay_ms } => {
+            members.push(("id", text(id)))
+            members.push(("kind", text("timer")))
+            members.push(("delayMs", std.json.Value.from_u64(delay_ms)))
+        }
+        .Signal { id } => {
+            members.push(("id", text(id)))
+            members.push(("kind", text("signal")))
+        }
+    }
+    object(move members)
+}
+
+priv fn input_json(input: Input) -> std.json.Value {
+    match input {
+        .WorkflowInput => object([("kind", text("workflow-input"))])
+        .StepOutput { step } => object([("kind", text("step-output")), ("step", text(step))])
+        .Literal { value } => object([("kind", text("literal")), ("value", value.clone())])
+    }
+}
+
+/// Checks a contract against a profile's `fixed` members: nothing missing, changed or unknown.
+/// The profile's capabilities decide which step kinds and timeouts a plan may use.
+pub fn validate(contract: std.json.Value, fixed: std.json.Value) fails { Invalid } {
+    // Encoding visits every node, so this also refuses repeated keys and bad numbers.
+    if canonical(contract)?.len() > MAX_BODY { fail Invalid {} }
+    let required: Vec<str> = ["appId", "activities", "workflows"]
+    let .Object { keys, values } = fixed else { fail Invalid {} }
+    for i in 0..keys.len() {
+        if canonical(field(contract, keys[i])?)? != canonical(values[i])? { fail Invalid {} }
+        required.push(keys[i].clone())
+    }
+    closed(contract, required)?
+
+    let _ = identifier(contract, "appId")?
+    let activities: Vec<str> = []
+    for item in items(contract, "activities")? {
+        let .Str { value: name } = item else { fail Invalid {} }
+        if !is_id(name) { fail Invalid {} }
+        if activities.len() > 0 && activities[activities.len() - 1] >= name { fail Invalid {} }
+        activities.push(name.clone())
+    }
+    let capabilities = items(fixed, "capabilities")?
+    let .Object { keys: ids, values: plans } = field(contract, "workflows")? else { fail Invalid {} }
+    if ids.len() == 0 || ids.len() > 64 { fail Invalid {} }
+    for i in 0..ids.len() {
+        if !is_id(ids[i]) { fail Invalid {} }
+        check_plan(plans[i], activities, capabilities)?
+    }
+}
+
+priv fn check_plan(plan: std.json.Value, activities: Vec<str>, capabilities: Vec<std.json.Value>) fails { Invalid } {
+    closed(plan, ["steps"])?
+    let prior: Vec<str> = []
+    for step in items(plan, "steps")? {
+        let id = identifier(step, "id")?
+        if contains(prior, id) { fail Invalid {} }
+        match string(step, "kind")? {
+            "activity" => {
+                if step.get_view("timeoutMs") is .Some(_) {
+                    if !offers(capabilities, "deadline") { fail Invalid {} }
+                    closed(step, ["id", "kind", "activity", "input", "timeoutMs"])?
+                    let _ = positive(step, "timeoutMs")?
+                } else {
+                    closed(step, ["id", "kind", "activity", "input"])?
+                }
+                if !contains(activities, string(step, "activity")?) { fail Invalid {} }
+                check_input(field(step, "input")?, prior)?
+            }
+            "timer" => {
+                if !offers(capabilities, "timer") { fail Invalid {} }
+                closed(step, ["id", "kind", "delayMs"])?
+                let _ = positive(step, "delayMs")?
+            }
+            "signal" => {
+                if !offers(capabilities, "signal") { fail Invalid {} }
+                closed(step, ["id", "kind"])?
+            }
+            _ => fail Invalid {}
+        }
+        prior.push(move id)
+    }
+}
+
+priv fn check_input(input: std.json.Value, prior: Vec<str>) fails { Invalid } {
+    match string(input, "kind")? {
+        "workflow-input" => closed(input, ["kind"])?
+        "step-output" => {
+            closed(input, ["kind", "step"])?
+            if !contains(prior, string(input, "step")?) { fail Invalid {} }
+        }
+        "literal" => {
+            closed(input, ["kind", "value"])?
+            if !within(field(input, "value")?, AUTHORED_DEPTH) { fail Invalid {} }
+        }
+        _ => fail Invalid {}
+    }
+}
+
+priv fn offers(capabilities: Vec<std.json.Value>, wanted: str) -> bool {
+    for item in capabilities {
+        if item is .Str { value } && value == wanted { return true }
+    }
+    false
+}
+
+priv fn contains(names: Vec<str>, wanted: str) -> bool {
+    for name in names {
+        if name == wanted { return true }
+    }
+    false
+}
+
+// An object of exactly these members. Callers have already refused repeated keys.
+priv fn closed(value: std.json.Value, names: Vec<str>) fails { Invalid } {
+    if !value.is_object() || value.len() != names.len() { fail Invalid {} }
+    for name in names {
+        if value.get_view(name) is .None { fail Invalid {} }
+    }
+}
+
+priv fn field(value: std.json.Value, key: str) -> std.json.Value fails { Invalid } {
+    value.get(key) ?? fail Invalid {}
+}
+
+priv fn string(value: std.json.Value, key: str) -> str fails { Invalid } {
+    let .Str { value: s } = field(value, key)? else { fail Invalid {} }
+    s
+}
+
+// A list's 1 to 64 items.
+priv fn items(value: std.json.Value, key: str) -> Vec<std.json.Value> fails { Invalid } {
+    let .List { items: found } = field(value, key)? else { fail Invalid {} }
+    if found.len() == 0 || found.len() > 64 { fail Invalid {} }
+    [found[i].clone() for i in 0..found.len()]
+}
+
+// Numbers are canonical by now, so only an integer's spelling parses here.
+priv fn positive(value: std.json.Value, key: str) -> u64 fails { Invalid } {
+    let n = field(value, key)?.as_u64() ?? fail Invalid {}
+    if n == 0 || n > SAFE_INTEGER { fail Invalid {} }
+    n
+}
+
+priv fn identifier(value: std.json.Value, key: str) -> str fails { Invalid } {
+    let s = string(value, key)?
+    if !is_id(s) { fail Invalid {} }
+    s
+}
+
+// Up to 63 bytes of lowercase words and digits joined by single hyphens, starting with a letter.
+priv fn is_id(s: str) -> bool {
+    if s.len() == 0 || s.len() > 63 || s.byte(0) < 'a' || s.byte(0) > 'z' { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '-' {
+            if i + 1 == s.len() || s.byte(i + 1) == '-' { return false }
+        } else if !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') { return false }
+    }
+    true
+}

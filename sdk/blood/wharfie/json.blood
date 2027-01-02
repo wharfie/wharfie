@@ -1,0 +1,255 @@
+/// Portable JSON over std.json. The standard parser supplies the grammar, UTF-8, surrogate and
+/// depth checks; this file adds what Codec-01 asks for beyond it.
+namespace wharfie
+
+/// A refusal. It carries no excerpt, offset or cause, so nothing private can escape through it.
+pub struct Invalid {}
+
+/// The longest document or frame body, in bytes.
+pub const MAX_BODY: u64 = 1048576
+
+/// The deepest an application's own value may nest, counting its outer container as 1.
+priv const AUTHORED_DEPTH: u64 = 64
+
+priv const SAFE_INTEGER: u64 = 9007199254740991
+
+/// Reads exactly one document, with every number respelled canonically (`1.0` becomes `1`).
+pub fn decode(bytes: [u8]) -> std.json.Value fails { Invalid } {
+    if bytes.len() == 0 || bytes.len() > MAX_BODY { fail Invalid {} }
+    let p = std.json.Pull.with_surrogates(bytes, .Reject)
+    let value = read(mut p) ?? fail Invalid {}
+    if !p.at_end() { fail Invalid {} }
+    value
+}
+
+// Pull refuses a 129th container, which also bounds this recursion.
+priv fn read(mut p: std.json.Pull) -> std.json.Value fails { Invalid, std.json.Bad } {
+    match p.peek_kind()? {
+        .Null => {
+            p.read_null()?
+            .Null
+        }
+        .Bool => .Bool { value: p.read_bool()? }
+        .Str => .Str { value: p.read_str()? }
+        .Number => {
+            let token = std.text.from_utf8_slice(p.read_raw()?) ?? fail Invalid {}
+            .Number { value: std.json.Number { text: number(token)? } }
+        }
+        .Array => {
+            let items = std.buf.new<std.json.Value>()
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) { items.push(read(mut p)?) }
+            .List { items: move items }
+        }
+        .Object => {
+            let keys = std.buf.new<str>()
+            let values = std.buf.new<std.json.Value>()
+            p.enter_object()?
+            loop {
+                let .Some(raw) = p.next_field_key()? else { break }
+                keys.push(std.json.key_str(raw)?)
+                values.push(read(mut p)?)
+            }
+            let _ = order(keys)?
+            .Object { keys: move keys, values: move values }
+        }
+    }
+}
+
+/// Compact canonical text. Values built by the application are checked as strictly as input.
+pub fn canonical(value: std.json.Value) -> str fails { Invalid } {
+    let out = std.bytes.Bytes.new()
+    write(mut out, value, std.json.MAX_DEPTH)?
+    out.into_str() ?? fail Invalid {}
+}
+
+priv fn write(mut out: std.bytes.Bytes, value: std.json.Value, left: u64) fails { Invalid } {
+    match value {
+        .Null => out.push_str("null")
+        .Bool { value: b } => out.push_str(if b { "true" } else { "false" })
+        .Str { value: s } => quote(mut out, s)
+        .Number { value: n } => {
+            // Number.text is an open field: it may not even be a number.
+            let .Number { value: exact } = decode(n.text)? else { fail Invalid {} }
+            out.push_str(exact.text)
+        }
+        .List { items } => {
+            if left == 0 { fail Invalid {} }
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                write(mut out, items[i], left - 1)?
+            }
+            out.push_byte(']')
+        }
+        .Object { keys, values } => {
+            if left == 0 || keys.len() != values.len() { fail Invalid {} }
+            let slots = order(keys)?
+            out.push_byte('{')
+            for i in 0..slots.len() {
+                if i > 0 { out.push_byte(',') }
+                quote(mut out, keys[slots[i]])
+                out.push_byte(':')
+                write(mut out, values[slots[i]], left - 1)?
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+priv fn quote(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte('"')
+    let at: u64 = 0
+    while at < text.len() {
+        let stop = std.json.find_escape(text, at)
+        out.push_str_range(text, at, stop - at)
+        if stop < text.len() { std.json.push_escape_byte(mut out, text.byte(stop)) }
+        at = stop + 1
+    }
+    out.push_byte('"')
+}
+
+/// Whether `value` nests at most `left` containers.
+priv fn within(value: std.json.Value, left: u64) -> bool {
+    match value {
+        .List { items } => {
+            if left == 0 { return false }
+            for i in 0..items.len() {
+                if !within(items[i], left - 1) { return false }
+            }
+            true
+        }
+        .Object { values, .. } => {
+            if left == 0 { return false }
+            for i in 0..values.len() {
+                if !within(values[i], left - 1) { return false }
+            }
+            true
+        }
+        _ => true
+    }
+}
+
+// Canonical member order, as positions. Equal neighbors are duplicate decoded keys.
+priv fn order(keys: buf<str>) -> Vec<u64> fails { Invalid } {
+    let slots: Vec<u64> = []
+    for i in 0..keys.len() { slots.push(i) }
+    slots.sort_by { a, b => compare_keys(keys[a], keys[b]) }
+    for i in 1..slots.len() {
+        if keys[slots[i - 1]] == keys[slots[i]] { fail Invalid {} }
+    }
+    slots
+}
+
+// Array indices come first, by value, then every other key by UTF-16 code unit.
+priv fn compare_keys(a: str, b: str) -> Ordering {
+    let (m, n) = (array_index(a), array_index(b))
+    if m != n { return std.Ord.cmp(m, n) }
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let (x, y) = (a.byte(i), b.byte(i))
+        if x != y {
+            // UTF-8 already sorts by scalar. Only U+E000 to U+FFFF (lead bytes EE and EF) move:
+            // they sort after the surrogate pairs that stand for lead bytes F0 and up.
+            if x >= 0xee && y >= 0xee && (x < 0xf0) != (y < 0xf0) { return std.Ord.cmp(y, x) }
+            return std.Ord.cmp(x, y)
+        }
+    }
+    std.Ord.cmp(a.len(), b.len())
+}
+
+// The key's array index, or 2^32 - 1, the first number that isn't one.
+priv fn array_index(key: str) -> u64 {
+    let none: u64 = 4294967295
+    if key.len() == 0 || key.len() > 10 || (key.len() > 1 && key.byte(0) == '0') { return none }
+    let n: u64 = 0
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if c < '0' || c > '9' { return none }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    std.num.min(n, none)
+}
+
+// The ECMAScript spelling of a JSON number, if binary64 holds its exact shortest decimal.
+priv fn number(token: str) -> str fails { Invalid } {
+    let negative = token.byte(0) == '-'
+    let d = decimal(token)
+    if d.digits.len() == 0 {
+        if negative { fail Invalid {} }
+        return "0"
+    }
+    // No shortest decimal needs more than 17 digits, nor an exponent near 400.
+    if d.digits.len() > 17 || d.power < -400 || d.power > 400 { fail Invalid {} }
+    let n = std.num.parse_f64("${d.digits}e${d.power}") ?? fail Invalid {}
+    // Every binary64 beyond this bound is an integer.
+    if n > SAFE_INTEGER.to_f64() { fail Invalid {} }
+    let shortest: str = ""
+    std.text.push_f64_shortest_compact(mut shortest, n)
+    let exact = decimal(shortest)
+    if exact.digits != d.digits || exact.power != d.power { fail Invalid {} }
+
+    let count = d.digits.len()
+    let point = count.to_i64() + d.power
+    let out: str = if negative { "-" } else { "" }
+    if d.power >= 0 {
+        out.push(d.digits)
+        out.push(std.text.repeat("0", d.power.to_u64()))
+    } else if point > 0 {
+        out.push(d.digits[0..point.to_u64()])
+        out.push(".")
+        out.push(d.digits[point.to_u64()..count])
+    } else if point > -6 {
+        out.push("0.")
+        out.push(std.text.repeat("0", (-point).to_u64()))
+        out.push(d.digits)
+    } else {
+        out.push(d.digits[0..1])
+        if count > 1 {
+            out.push(".")
+            out.push(d.digits[1..count])
+        }
+        out.push("e${point - 1}")
+    }
+    out
+}
+
+// `digits` times ten to the `power`, with no zero at either end. Zero has no digits.
+priv struct Decimal {
+    digits: str
+    power: i64
+}
+
+// Reads a token that already satisfies the JSON grammar, ignoring its sign.
+priv fn decimal(token: str) -> Decimal {
+    let digits = std.bytes.Bytes.new()
+    let power: i64 = 0
+    let fraction = false
+    let at: u64 = 0
+    while at < token.len() && token.byte(at) != 'e' && token.byte(at) != 'E' {
+        let c = token.byte(at)
+        at += 1
+        if c == '.' {
+            fraction = true
+        } else if c != '-' {
+            if fraction { power -= 1 }
+            // Leading zeros carry no information.
+            if c != '0' || digits.len() > 0 { digits.push_byte(c) }
+        }
+    }
+    let minus = at + 1 < token.len() && token.byte(at + 1) == '-'
+    let exponent: i64 = 0
+    while at < token.len() {
+        let c = token.byte(at)
+        // Ten million already exceeds what a whole document of zeros could cancel.
+        if c >= '0' && c <= '9' && exponent < 10000000 {
+            exponent = exponent * 10 + (c - '0').to_i64()
+        }
+        at += 1
+    }
+    while digits.len() > 0 && digits.byte(digits.len() - 1) == '0' {
+        digits.truncate(digits.len() - 1)
+        power += 1
+    }
+    power += if minus { -exponent } else { exponent }
+    Decimal { digits: digits.to_str() ?? "", power }
+}

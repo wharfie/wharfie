@@ -1,0 +1,54 @@
+/// The example's declarations. They name activities but can't reach their code.
+namespace app
+
+/// The M1 application from the first-proof descriptor.
+pub fn steady_file() -> wharfie.App {
+    wharfie.App {
+        id: "steady-file",
+        activities: ["capture", "verify"],
+        workflows: [wharfie.Workflow {
+            id: "check",
+            steps: [
+                wharfie.call("capture", "capture", .WorkflowInput),
+                .Timer { id: "wait", delay_ms: 2000 },
+                wharfie.call("verify", "verify", .StepOutput { step: "capture" }),
+            ]
+        }]
+    }
+}
+
+/// The SDK kit's local application. Its signal and timeout are beyond M1.
+pub fn sdk_example() -> wharfie.App {
+    wharfie.App {
+        id: "sdk-example",
+        activities: ["burst", "canonical", "echo", "fail", "note", "pause", "write"],
+        workflows: [
+            wharfie.Workflow {
+                id: "flow",
+                steps: [
+                    wharfie.call("first", "echo", .WorkflowInput),
+                    wharfie.call("copy", "echo", .StepOutput { step: "first" }),
+                    .Timer { id: "wait", delay_ms: 2000 },
+                    wharfie.call("clock", "echo", .StepOutput { step: "wait" }),
+                    .Signal { id: "approved" },
+                    wharfie.call("review", "note", .StepOutput { step: "approved" }),
+                    wharfie.call("done", "echo", .Literal { value: wharfie.list([wharfie.text("ready"), .Null]) }),
+                ]
+            },
+            wharfie.Workflow {
+                id: "failure",
+                steps: [wharfie.call("stop", "fail", .Literal { value: .Null })]
+            },
+            wharfie.Workflow {
+                id: "interrupt",
+                steps: [.Activity {
+                    id: "pause", activity: "pause", input: .WorkflowInput, timeout_ms: .Some(1500)
+                }]
+            },
+            wharfie.Workflow {
+                id: "publish",
+                steps: [wharfie.call("append", "write", .Literal { value: wharfie.text("post") })]
+            },
+        ]
+    }
+}

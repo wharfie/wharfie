@@ -1,0 +1,5 @@
+Package {
+    name: "wharfie"
+    // Only std.os.Libc, to poll, read and write the two activity pipes.
+    ffi: Ffi {}
+}

@@ -1,0 +1,55 @@
+/// Test-only compiler probe for the SDK kit: `compiler m1` or `compiler local`. It lays the JSON
+/// object on stdin over the authored contract, then lets the SDK accept or refuse the result.
+namespace compiler
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let changes = std.sys.Stdio.read_all_bytes(wharfie.MAX_BODY)?
+    let output = try { compile(std.os.args(), changes)? } catch { wharfie.Invalid {} => return 64 }
+    std.sys.Stdio.write_out(output)?
+    0
+}
+
+priv fn compile(args: Vec<str>, changes: [u8]) -> str fails { wharfie.Invalid } {
+    if args.len() != 1 { fail wharfie.Invalid {} }
+    let changed = wharfie.decode(changes)?
+    match args[0] {
+        "m1" => {
+            let contract = app.steady_file().contract(wharfie.m1()?)
+            wharfie.canonical(wharfie.describe(overlay(contract, changed)?)?)?
+        }
+        "local" => {
+            let fixed = local()?
+            let contract = overlay(app.sdk_example().contract(fixed), changed)?
+            wharfie.validate(contract, fixed)?
+            wharfie.canonical(wharfie.object([
+                ("kind", wharfie.text("wharfie.sdk.example")),
+                ("exampleVersion", std.json.Value.from_u64(1)),
+                ("contract", move contract),
+            ]))?
+        }
+        _ => fail wharfie.Invalid {}
+    }
+}
+
+// The kit's vocabulary for the union of features, never a production profile.
+priv fn local() -> std.json.Value fails { wharfie.Invalid } {
+    wharfie.decode(r#"{
+        "capabilities": ["cancel", "deadline", "linear", "logs", "signal", "timer", "unsafe-activity"],
+        "processVersion": 1,
+        "protocolVersion": 1,
+        "roles": {"cli": "handler", "mapper": "handler", "activity": "handler"},
+        "settings": ["WHARFIE_SETTING_WITNESS"]
+    }"#)?
+}
+
+// Replaces or adds members, leaving every judgment about them to the SDK.
+priv fn overlay(contract: std.json.Value, changes: std.json.Value) -> std.json.Value fails { wharfie.Invalid } {
+    let .Object { keys, values } = contract else { fail wharfie.Invalid {} }
+    let .Object { keys: changed, values: replacements } = changes else { fail wharfie.Invalid {} }
+    let members: Vec<(str, std.json.Value)> = []
+    for i in 0..keys.len() {
+        if changes.get_view(keys[i]) is .None { members.push((keys[i].clone(), values[i].clone())) }
+    }
+    for i in 0..changed.len() { members.push((changed[i].clone(), replacements[i].clone())) }
+    wharfie.object(move members)
+}

@@ -1,0 +1,130 @@
+name: Portable SDK Blood
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/portable-sdk-blood.yml'
+      - 'sdk/blood/**'
+      - 'experiments/blood-runtime/toolchain/**'
+      - 'conformance/v1/**'
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/portable-sdk-blood.yml'
+      - 'sdk/blood/**'
+      - 'experiments/blood-runtime/toolchain/**'
+      - 'conformance/v1/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portable-sdk-blood-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
+jobs:
+  build:
+    name: Blood SDK / clean build ${{ matrix.copy }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          persist-credentials: false
+      - name: Verify exact candidate and prepare the linker
+        run: |
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          echo "source=$HEAD_SHA runner=$ImageVersion"
+          echo "ROOT=$RUNNER_TEMP/blood-${{ matrix.copy }}" >> "$GITHUB_ENV"
+          if [[ ! -x /usr/lib/llvm-18/bin/ld.lld ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends lld-18
+          fi
+      - name: Build the locked compiler probe and handler
+        run: bash sdk/blood/example/build.sh "$ROOT"
+      - name: Prove that no engine library is linked
+        shell: bash
+        run: |
+          tools="$PWD/experiments/blood-runtime/toolchain"
+          cd "$ROOT"
+          # Blood hashes its own symbols, but C symbols and shared libraries keep their names.
+          for program in compiler handler; do
+            test "$(readelf -d "$program" | awk '/NEEDED/ {print $NF}')" = '[libc.so.6]'
+            nm --defined-only "$program" > "$program.symbols"
+            if grep -E ' (sqlite3|wf)_' "$program.symbols"; then exit 1; fi
+          done
+          # Only the handler has the activity module's constructor.
+          grep ' activities_init$' handler.symbols
+          if grep ' activities_init$' compiler.symbols; then exit 1; fi
+          # The staged workspace can't reach an engine package, even one that is all Blood.
+          cp -R example engine-control
+          cd engine-control/handler
+          sed -i 's/Dep { name: "app" }/&, Dep { name: "codec" }/' package.blood
+          grep -F 'Dep { name: "codec" }' package.blood
+          if bash "$tools/build.sh" "$ROOT" handler.main "$ROOT/unexpected" > "$ROOT/refusal" 2>&1; then
+            echo 'The example linked an engine package'
+            exit 1
+          fi
+          cat "$ROOT/refusal"
+          grep -F codec "$ROOT/refusal"
+          test ! -e "$ROOT/unexpected"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: blood-sdk-${{ matrix.copy }}
+          path: |
+            ${{ env.ROOT }}/compiler
+            ${{ env.ROOT }}/handler
+            ${{ env.ROOT }}/digests
+          if-no-files-found: error
+          retention-days: 7
+
+  check:
+    name: Blood SDK / standalone kit
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: blood-sdk-*
+          path: ${{ runner.temp }}/builds
+      - name: Compare the two clean builds
+        run: |
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          cd "$RUNNER_TEMP/builds"
+          for file in compiler handler digests; do
+            cmp "blood-sdk-1/$file" "blood-sdk-2/$file"
+          done
+          chmod 0500 blood-sdk-1/compiler blood-sdk-1/handler
+      - name: Run every standalone kit case
+        shell: bash
+        run: |
+          suite=$(cat conformance/v1/sdk/suite.sha256)
+          builds="$RUNNER_TEMP/builds"
+          # Run build 1 against the digests that build 2's runner recorded.
+          digest() { awk -v name="$1" '$2 == name {print $1}' "$builds/blood-sdk-2/digests"; }
+          {
+            echo "Candidate: $HEAD_SHA"
+            echo "Suite: $suite"
+            cat sdk/blood/example/sources.lock "$builds/blood-sdk-2/digests"
+          } | sed 's/^/    /' | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -ISB conformance/v1/sdk/kit.py check --sdk blood --suite-sha256 "$suite" \
+            --compiler "$builds/blood-sdk-1/compiler" --compiler-sha256 "$(digest compiler)" \
+            --handler "$builds/blood-sdk-1/handler" --handler-sha256 "$(digest handler)" |
+            tee "$RUNNER_TEMP/results"
+          sed 's/^/    /' "$RUNNER_TEMP/results" >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx 'ok 191 cases; 0 mutants' "$RUNNER_TEMP/results"

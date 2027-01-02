@@ -1,0 +1,4 @@
+Package {
+    name: "app"
+    deps: [Dep { name: "wharfie", allow_ffi: true }]
+}
