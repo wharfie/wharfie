@@ -1,0 +1,32 @@
+namespace probe
+
+// Minimal uninstrumented library consumer, no controller or replay surface.
+// The fixture supplies a start; real STARTED and fencing belong to #496.
+priv fn run() -> u8 needs { guard.Os, stage.Files, std.sys.Stdio } fails { std.sys.IoError } {
+    let app = stage.load() ?? return 6
+    let settings = guard.settings() ?? return 2
+    let root = stage.Files.env(c"WHARFIE_DATA_ROOT") ?? return 6
+    let spool = root.to_str() ?? return 6
+    let body = std.sys.Stdio.read_all_bytes(codec.MAX_BYTES + 1)?
+    let start = codec.decode(body) ?? return 2
+    std.sys.Stdio.write_out("ready\n")?
+    let h = guard.prepare(app, spool, settings) ?? return 7
+    if (try guard.check(h)).is_err() || (try guard.bind(mut h, start)).is_err() {
+        let _ = guard.cleanup(mut h)
+        return 8
+    }
+    let sent = guard.release(mut h)
+    let duplicate = guard.release(mut h)
+    let report = guard.collect(mut h)
+    if !guard.cleanup(mut h) { return 9 }
+    if !sent || duplicate || report.owner.status != 0 || !report.owner.complete { return 11 }
+    if report.verified is .Some(_) { return 0 }
+    10
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { guard.Os, stage.Files } {
+        guard.bootstrap()
+        run()?
+    }
+}

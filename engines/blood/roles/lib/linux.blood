@@ -1,0 +1,62 @@
+namespace roles
+
+pub extern service Os {
+    fn argc() -> u64 = "wf_roles_argc"
+    fn arg(i: u64) -> Option<std.ffi.CStr> = "wf_roles_arg"
+    fn equal(i: u64, bytes: [u8]) -> i32 = "wf_roles_equal"
+    fn envc() -> u64 = "wf_roles_envc"
+    fn prefix(i: u64, s: std.ffi.CStr) -> i32 = "wf_roles_prefix"
+    fn exec(fd: i32, name: [u8], first: u64, entry: std.ffi.CStr, keep: [u8], flags: i32) -> i32 = "wf_roles_exec"
+    fn memfd(name: std.ffi.CStr, flags: u32) -> i32 = "memfd_create"
+    fn chmod(fd: i32, mode: u32) -> i32 = "fchmod"
+    fn fcntl(fd: i32, op: i32, arg: i32) -> i32 = "wf_roles_fcntl"
+    fn read(fd: i32, mut dst: [u8], offset: u64) -> i64 = "wf_roles_read"
+    fn write(fd: i32, data: [u8]) -> i64 = "wf_roles_write"
+    fn seek(fd: i32, offset: i64, origin: i32) -> i64 = "lseek"
+    fn close(fd: i32) -> i32 = "close"
+    fn mark(first: u32, last: u32, flags: i32) -> i32 = "close_range"
+    fn dup(fd: i32, to: i32) -> i32 = "dup2"
+    fn pipe(mut reader: i32, mut writer: i32, flags: i32) -> i32 = "wf_roles_pipe"
+    fn fork() -> i32 = "fork"
+    fn quit(status: i32) = "_exit"
+    fn group(pid: i32, pgid: i32) -> i32 = "setpgid"
+    fn reset(sig: i32) -> i32 = "wf_roles_default"
+    fn subreaper(on: i32) -> i32 = "wf_roles_subreaper"
+    fn wait(pid: i32, mut status: i32, options: i32) -> i32 = "wf_roles_wait"
+    fn waitid(pid: i32, options: i32) -> i32 = "wf_roles_waitid"
+    fn signal(pid: i32, sig: i32) -> i32 = "wf_roles_signal"
+    fn ns(clock: i32) -> i64 = "wf_roles_ns"
+    fn sleep_us(us: u32) -> i32 = "usleep"
+    fn mask(mode: u32) -> u32 = "umask"
+    fn chdir(fd: i32) -> i32 = "fchdir"
+    fn random(mut bytes: [u8]) -> i64 = "wf_roles_random"
+    fn mkdir(dir: i32, leaf: [u8], mode: u32) -> i32 = "wf_roles_mkdir"
+    fn open(dir: i32, path: [u8], flags: i32) -> i32 = "wf_roles_open"
+    fn unlink(dir: i32, leaf: [u8], flags: i32) -> i32 = "wf_roles_unlink"
+    fn stat(dir: i32, path: [u8], flags: i32, mut dev: u64, mut ino: u64) -> i32 = "wf_roles_stat"
+    fn stream(fd: i32) -> u64 = "fdopendir"
+    fn next(dir: u64, mut name: [u8]) -> i64 = "wf_roles_next"
+    fn finish(dir: u64) -> i32 = "closedir"
+}
+
+priv const AT_EMPTY_PATH: i32 = 4096
+priv const CLOEXEC: i32 = 524288
+priv const NONBLOCK: i32 = 2048
+priv const EINTR: i64 = -4
+priv const AGAIN: i64 = -11
+
+priv fn io() -> stage.Error { stage.Error { code: "IO" } }
+priv fn integrity() -> stage.Error { stage.Error { code: "INTEGRITY" } }
+priv fn invalid() -> stage.Error { stage.Error { code: "MAPPER" } }
+
+// Move private descriptors above stdio even if the operator closed one.
+priv fn private_fd(fd: i32) -> i32 needs { Os } {
+    if fd < 0 || fd > 2 { return fd }
+    let high = Os.fcntl(fd, 1030, 3) // F_DUPFD_CLOEXEC
+    let _ = Os.close(fd)
+    high
+}
+
+priv fn close_on_exec() -> bool needs { Os } {
+    Os.mark(3, 4294967295, 4) == 0 // CLOSE_RANGE_CLOEXEC
+}

@@ -1,0 +1,178 @@
+namespace verifier
+
+priv const CONTROL_LIMIT: u64 = 65536
+priv const PAIR_LIMIT: u64 = 2097160 // two 1 MiB bodies and their prefixes
+
+priv fn invalid() -> stage.Error { stage.Error { code: "CONTROL" } }
+
+// Hash the running image through the kernel's pinned reference. Neither the
+// staged engine digest nor argv[0] authenticates this separate executable.
+priv fn self_digest() -> str needs { stage.Files, roles.Os } fails { stage.Error } {
+    let reference = stage.Files.running()
+    if reference < 0 { fail invalid() }
+    defer { let _ = stage.Files.close(reference) }
+    let fd = stage.Files.open(reference, c"/proc/self/fd")
+    if fd < 0 { fail invalid() }
+    defer { let _ = stage.Files.close(fd) }
+    let hash = std.crypto.Sha256.new()
+    let block: Vec<u8> = Vec.filled(codec.MAX_BYTES, 0)
+    loop {
+        let n = roles.Os.read(fd, mut block, 0)
+        if n == -4 { continue }
+        if n < 0 { fail invalid() }
+        if n == 0 { break }
+        hash.update(block[0..n.to_u64()])
+    }
+    std.enc.hex_str(hash.finish())
+}
+
+// The decoder rejects duplicate keys. Require the exact member count and
+// look up every required field, including those inside target, scope and exit.
+priv fn arity(v: codec.Value, count: u64) fails { stage.Error } {
+    if v is .Object(fields) {
+        if fields.len() == count { return }
+    }
+    fail invalid()
+}
+
+priv fn field(v: codec.Value, key: str) -> codec.Value fails { stage.Error } {
+    if v is .Object(fields) {
+        for i in 0..fields.len() {
+            if fields[i].key == key { return fields[i].value.clone() }
+        }
+    }
+    fail invalid()
+}
+
+priv fn text(v: codec.Value, key: str) -> str fails { stage.Error } {
+    let value = field(v, key)?
+    if value is .String(s) { return s.clone() }
+    fail invalid()
+}
+
+priv fn number(v: codec.Value, key: str) -> u64 fails { stage.Error } {
+    let value = field(v, key)?
+    if value is .Number(n) {
+        if n >= 0.0 && n <= 9007199254740991.0 && n.to_u64().to_f64() == n {
+            return n.to_u64()
+        }
+    }
+    fail invalid()
+}
+
+priv fn flag(v: codec.Value, key: str) -> bool fails { stage.Error } {
+    let value = field(v, key)?
+    if value is .Boolean(b) { return b }
+    fail invalid()
+}
+
+priv fn exit_facts(v: codec.Value) -> guard.Exit fails { stage.Error } {
+    arity(v, 4)?
+    if number(v, "leaderExitCode")? != 0 { fail invalid() }
+    guard.Exit {
+        leader_status: 0, stdout_ended: flag(v, "stdoutEnded")?,
+        reporter_stopped: flag(v, "reporterStopped")?, group_exited: flag(v, "groupExited")?
+    }
+}
+
+priv fn resolve(target: codec.Value) -> codec.Value needs { stage.Files, ledger.Os, ledger.Sql } fails { stage.Error, ledger.Error } {
+    arity(target, 4)?
+    let scope = field(target, "scope")?
+    arity(scope, 3)?
+    let app = stage.offline()?
+    if text(scope, "appId")? != app.app_id || text(scope, "revisionId")? != app.revision_id {
+        fail invalid()
+    }
+    let run = text(scope, "runId")?
+    let invocation = text(target, "invocationId")?
+    let attempt = text(target, "attemptId")?
+    let generation = number(target, "generation")?
+    if generation == 0 { fail invalid() }
+    let path = stage.Files.env(c"WHARFIE_DATA_ROOT") ?? fail invalid()
+    let root = path.to_str() ?? fail invalid()
+    let store = ledger.open(root, app, false)?
+    defer { ledger.close(store) }
+    ledger.anchor(store, app, run, invocation, attempt, generation.to_i64())?
+}
+
+// Ordinary guard verification also permits logs and failure terminals.
+// Constrain both verdicts to the capture pair, then pass the original bytes
+// through the same full protocol and start comparison used for settlement.
+priv fn compare(expected: codec.Value, data: [u8], facts: guard.Exit) -> Option<guard.Verified> fails { stage.Error } {
+    if data.len() < 10 { fail invalid() }
+    let second = 4 + std.bytes.load_u32_be(data, 0).to_u64()
+    if second <= 4 || second > 4 + codec.MAX_BYTES || second + 4 >= data.len() { fail invalid() }
+    let length = std.bytes.load_u32_be(data, second).to_u64()
+    if length > codec.MAX_BYTES || second + 4 + length != data.len() { fail invalid() }
+    let last = codec.decode(data[second+4..data.len()]) ?? fail invalid()
+    if text(last, "type")? != "completed" { fail invalid() }
+    let result: Option<guard.Verified> = .None
+    try {
+        let proof = guard.verify(expected, data, facts)?
+        result = .Some(move proof)
+    } catch {
+        e => { if e.code != "foreign-attempt" { fail e } }
+    }
+    move result
+}
+
+priv fn reply(proof: Option<guard.Verified>, identity: str, digest: str) -> Vec<u8> fails { stage.Error } {
+    let members: Vec<codec.Member> = [
+        codec.Member { key: "verificationVersion", value: .Number(1.0) },
+        codec.Member { key: "verifierSha256", value: .String(identity.clone()) },
+        codec.Member { key: "transcriptSha256", value: .String(digest.clone()) }
+    ]
+    if proof is .Some(checked) {
+        let terminal: Vec<codec.Member> = [
+            codec.Member { key: "type", value: .String("completed") },
+            codec.Member { key: "result", value: field(checked.terminal, "result")? }
+        ]
+        members.push(codec.Member { key: "status", value: .String("VERIFIED") })
+        members.push(codec.Member { key: "terminal", value: .Object(move terminal) })
+    } else {
+        members.push(codec.Member { key: "status", value: .String("REJECTED") })
+        members.push(codec.Member { key: "reason", value: .String("foreign-attempt") })
+    }
+    let body = codec.canonical(.Object(move members)) ?? fail invalid()
+    if body.len() > CONTROL_LIMIT { fail invalid() }
+    let packet = std.bytes.Bytes.new()
+    packet.push_u32_be(body.len().to_u32())
+    packet.push_bytes(body)
+    std.bytes.Bytes.into_vec(move packet)
+}
+
+priv fn exchange(raw: [u8]) -> Vec<u8> needs { stage.Files, roles.Os, ledger.Os, ledger.Sql } fails { stage.Error, ledger.Error } {
+    if raw.len() < 4 { fail invalid() }
+    let end = 4 + std.bytes.load_u32_be(raw, 0).to_u64()
+    if end <= 4 || end > 4 + CONTROL_LIMIT || end >= raw.len() || raw.len() - end > PAIR_LIMIT {
+        fail invalid()
+    }
+    let header = codec.decode(raw[4..end]) ?? fail invalid()
+    arity(header, 6)?
+    let data = raw[end..raw.len()]
+    let digest = codec.sha256_hex(data)
+    if number(header, "verificationVersion")? != 1 || text(header, "operation")? != "verify-only" ||
+        number(header, "transcriptBytes")? != data.len() || text(header, "transcriptSha256")? != digest {
+        fail invalid()
+    }
+    let facts = exit_facts(field(header, "exit")?)?
+    let expected = resolve(field(header, "target")?)?
+    let proof = compare(expected, data, facts)?
+    reply(proof, self_digest()?, digest)?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { stage.Files, roles.Os, ledger.Os, ledger.Sql } {
+        if roles.argc() != 0 { return 2 }
+        try {
+            // One bounded buffer through EOF, including room to detect excess
+            // input. Neither declared length controls an allocation.
+            let raw = std.sys.Stdio.read_all_bytes(4 + CONTROL_LIMIT + PAIR_LIMIT + 1)?
+            let packet = exchange(raw)?
+            std.sys.Stdio.write_out(packet)?
+            0u8
+        } catch {
+            _ => 2u8
+        }
+    }
+}

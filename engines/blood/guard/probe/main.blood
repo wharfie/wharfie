@@ -1,0 +1,81 @@
+namespace probe
+
+// Isolated physical probe. The observer can park an actual write syscall
+// at each '+' boundary. No gate, synthetic clock or path enters the app.
+priv fn hit(selected: str, name: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if selected == name { std.sys.Stdio.write_out("+")? }
+}
+
+priv fn run(trial: str) -> u8 needs { guard.Os, stage.Files, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let app = stage.load() ?? return 6
+    let settings = guard.settings() ?? return 2
+    let root = stage.Files.env(c"WHARFIE_DATA_ROOT") ?? return 6
+    let spool = root.to_str() ?? return 6
+    let raw = std.sys.Stdio.read_all_bytes(codec.MAX_BYTES + 1)?
+    let start = codec.decode(raw) ?? return 2
+    let ctrl = control(app, start) ?? return 16
+    std.sys.Stdio.write_out("ready\n")?
+    let h = guard.prepare(app, spool, settings) ?? return 7
+    defer { let _ = guard.cleanup(mut h) }
+    hit(trial, "prepared")?
+    if trial == "abort" {
+        if !guard.cleanup(mut h) { return 9 }
+        return 12
+    }
+    // Exercise an unexpected extra wait in the owner's adoption sweep.
+    // The observer confirms this child has exited before freeing the app.
+    if trial == "stray" {
+        let child = guard.Os.fork()
+        if child < 0 { return 7 }
+        if child == 0 { guard.Os.exit(0) }
+    }
+    try {
+        guard.check(h)?
+        hit(trial, "claimed")?
+        hit(trial, "started")?
+        guard.bind(mut h, start)?
+        hit(trial, "bound")?
+        let armed = trial == "released" || trial == "mid-header" || trial == "withhold-exit"
+        if armed { guard.arm(mut h, trial)? }
+        if !guard.release(mut h) || guard.release(mut h) { return 13 }
+        if armed {
+            if !guard.await_cut(h) { return 14 }
+            hit(trial, trial)?
+        }
+        let report = guard.collect(mut h)
+        if ctrl.fd >= 0 {
+            if report.verified is .None || (try exchange(ctrl, mut h)).is_err() { return 16 }
+            if !guard.cleanup(mut h) { return 9 }
+            return 0
+        }
+        let r = report.owner
+        if trial == "" {
+            if !guard.cleanup(mut h) { return 9 }
+            if r.status != 0 || !r.complete { return 11 }
+            if report.verified is .Some(_) { return 0 }
+            return 10
+        }
+        std.sys.Stdio.write_out("${r.status} ${r.adopted} ${r.killed} ${r.signalled} ${r.complete} ${r.timely} ${r.secondary} ${r.fallback} ${r.extra}\n")?
+        if (trial == "retain" || trial == "stray") && guard.cleanup(mut h) { return 17 }
+        if report.verified is .None { return 10 }
+        if trial == "logs" {
+            let proof = report.verified ?? return 10
+            std.sys.Stdio.write_out("${report.bytes.len()} ${codec.sha256_hex(report.bytes)} ${proof.frames_digest}\n")?
+        }
+        0u8
+    } catch {
+        stage.Error { code } => if code == "INTEGRITY" { 6u8 } else { 8u8 }
+        _ => ?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    provide { guard.Os, stage.Files } {
+        guard.bootstrap()
+        let args = std.os.args()
+        if args.len() == 0 { return run("")? }
+        if args.len() != 1 { return 1 }
+        if args[0] == "replay" { return replay()? }
+        run(args[0])?
+    }
+}

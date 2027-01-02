@@ -1,0 +1,98 @@
+namespace ledger
+
+// Read actual rows without folding a run or re-deriving anything from its
+// history. Damaged links need not join; the M1 copies have a single run and
+// record capture first, even when the attempt ID itself has been replaced.
+priv fn probe_text(db: Db, sql: str) -> str needs { Sql } fails { Error } {
+    let q = query(db, sql, [])?
+    defer { let _ = Sql.finish(q) }
+    if !row(q)? { fail corrupt() }
+    let result = text(q, 0)?
+    if row(q)? { fail corrupt() }
+    move result
+}
+
+priv fn receipt_rows(db: Db) -> str needs { Sql } fails { Error } {
+    // A corrupt table may contain a row missing from both indexes.
+    let q = query(db, "SELECT name,workflow,input,caller,epoch,session_digest FROM receipts NOT INDEXED ORDER BY rowid", [])?
+    defer { let _ = Sql.finish(q) }
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    while row(q)? {
+        let name = text(q, 0)?
+        let workflow = text(q, 1)?
+        let input = text(q, 2)?
+        let caller = text(q, 3)?
+        let epoch = integer(q, 4)?
+        let digest = text(q, 5)?
+        element(mut b, "{\"name\":\"$name\",\"workflowId\":\"$workflow\",\"input\":$input,\"caller\":$caller,\"admissionEpoch\":$epoch,\"admissionSessionDigest\":\"$digest\"}")?
+    }
+    b.push_byte(']')
+    b.to_str() ?? fail corrupt()
+}
+
+priv fn probe_blob(db: Db, sql: str, limit: u64) -> Vec<u8> needs { Sql } fails { Error } {
+    let q = query(db, sql, [])?
+    defer { let _ = Sql.finish(q) }
+    if !row(q)? || Sql.kind(q, 0) != 4 { fail corrupt() }
+    let n = Sql.bytes(q, 0)
+    if n <= 0 || n.to_u64() > limit { fail corrupt() }
+    let data: Vec<u8> = Vec.filled(n.to_u64(), 0)
+    if Sql.copy(q, 0, mut data) != n || row(q)? { fail corrupt() }
+    move data
+}
+
+priv fn probe_end(data: [u8], at: u64) -> u64 fails { Error } {
+    if at + 4 > data.len() { fail corrupt() }
+    let n = std.bytes.load_u32_be(data, at).to_u64()
+    if n == 0 || n > codec.MAX_BYTES || at + 4 + n > data.len() { fail corrupt() }
+    at + 4 + n
+}
+
+priv fn capture_wire(db: Db) -> Vec<u8> needs { Sql } fails { Error } {
+    probe_blob(db, "SELECT transcript FROM settlements WHERE rowid=1", guard.MAX_TRANSCRIPT)?
+}
+
+priv fn component_bodies(db: Db) -> str needs { Sql } fails { Error } {
+    let data = capture_wire(db)?
+    let pos = probe_end(data, 0)?
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    while pos < data.len() {
+        let end = probe_end(data, pos)?
+        let body = std.text.from_utf8_slice(data[pos + 4..end]) ?? fail corrupt()
+        element(mut b, body)?
+        pos = end
+    }
+    b.push_byte(']')
+    b.to_str() ?? fail corrupt()
+}
+
+pub fn physical(store: Store, app: stage.Stage, op: str, trial: str) -> str needs { Os, Sql } fails { Error } {
+    begin_read(store, app)?
+    let db = store.db
+    defer { rollback(db) }
+    if op == "stored-link" {
+        let sql = match trial {
+            "swapped-domain" => "SELECT timer FROM timers"
+            "sibling-step" => "SELECT continuation FROM cursors"
+            "stale-generation" => "SELECT attempt FROM attempts WHERE rowid=1"
+            _ => { fail corrupt() }
+        }
+        return canonical(.String(probe_text(db, sql)?))?
+    }
+    if op != "stored-facts" { fail corrupt() }
+    let run = probe_text(db, "SELECT run FROM runs")?
+    match trial {
+        "duplicate-receipt" => receipt_rows(db)?
+        "extra-work" => work_json(db)?
+        "orphan-attempt" => attempts_json(db, run)?
+        "missing-output" | "changed-output" => outputs_json(db, run)?
+        "missing-start" | "changed-start" =>
+            probe_text(db, "SELECT coalesce('['||start||']','[]') FROM attempts WHERE rowid=1")?
+        "missing-exit" | "changed-exit" =>
+            probe_text(db, "SELECT coalesce((SELECT '['||exit||']' FROM settlements WHERE rowid=1),'[]')")?
+        "missing-protocol" | "changed-protocol" | "changed-settlement" => component_bodies(db)?
+        _ => { fail corrupt() }
+    }
+}

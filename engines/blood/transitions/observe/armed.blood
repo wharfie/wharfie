@@ -1,0 +1,8 @@
+namespace ledger
+
+// Instrumented builds only. Arm the guard outside the release transaction.
+pub fn launch_armed(store: Store, app: stage.Stage, given: Ticket, mut h: guard.Handle, boundary: str) -> bool needs { Os, Sql, guard.Os, stage.Files } fails { Error } {
+    bind_start(store, app, given, mut h)?
+    guard.arm(mut h, boundary) ?? fail corrupt()
+    release_once(store, app, given, mut h)?
+}

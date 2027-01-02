@@ -1,0 +1,225 @@
+namespace ledger
+
+// DELETE mode, pinned Unix pager. The main file can contain uncommitted
+// pages. Any before-image the pager could put back must also belong to the
+// selected store. Leave all playback, truncation and deletion to SQLite.
+priv fn journal_word(bytes: [u8], at: u64) -> u64 {
+    let value: u64 = 0
+    for i in 0..4 { value = value * 256 + bytes[at + i].to_u64() }
+    value
+}
+
+// A short final sector can hold either stale data or a header fragment.
+// Count only the bytes actually read, including across EINTR/short reads.
+priv fn journal_read(fd: i32, at: u64, mut bytes: Vec<u8>, deadline: i64) -> u64 needs { Os } fails { Error } {
+    let used: u64 = 0
+    while used < bytes.len() {
+        before_deadline(deadline)?
+        let count = Os.pread(fd, mut bytes, used, (at + used).to_i64())
+        if count == -4 { continue }
+        if count < 0 { fail io() }
+        if count == 0 { break }
+        used += count.to_u64()
+    }
+    before_deadline(deadline)?
+    used
+}
+
+priv fn magic_matches(bytes: [u8], used: u64) -> u64 {
+    let magic: Vec<u8> = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]
+    let matches: u64 = 0
+    for i in 0..magic.len() {
+        if i >= used { break }
+        if bytes[i] == magic[i] { matches += 1 }
+    }
+    matches
+}
+
+// FULL writes a zero magic AND a zero record count before syncing.
+priv fn unsynced(header: [u8]) -> bool {
+    journal_word(header, 0) == 0 && journal_word(header, 4) == 0 && journal_word(header, 8) == 0
+}
+
+// SQLite checks for a super-journal at EOF *before* walking the headers.
+// A single-database writer never emits that trailer. Refuse the signature
+// even in a stale tail; never interpret or follow a pathname from the file.
+priv fn single_database(fd: i32, size: u64, deadline: i64) needs { Os } fails { Error } {
+    let end: Vec<u8> = Vec.filled(8, 0)
+    if journal_read(fd, size - 8, mut end, deadline)? != 8 || magic_matches(end, 8) == 8 { fail wrong() }
+}
+
+priv fn journal_checksum(record: [u8], seed: u64) -> bool {
+    let data = record[4..PAGE + 4]
+    // SQLite pager_cksum samples every 200th byte in reverse, modulo 2^32.
+    let sum = seed
+    let i = PAGE
+    while i > 200 {
+        i -= 200
+        sum += data[i].to_u64()
+    }
+    sum % 4294967296 == journal_word(record, PAGE + 4)
+}
+
+// SQLite can truncate to the header's original page count before it
+// restores any records. Check against the committed database header:
+// the before-image of page one if present, otherwise the locked main.
+priv fn original_size(page: [u8], original: u64) fails { Error } {
+    if journal_word(page, 24) != journal_word(page, 92) || journal_word(page, 28) != original { fail wrong() }
+}
+
+// A hot growth commit may already advertise pages it hasn't written.
+// Only the old extent must exist. With a cold or empty journal, the main
+// file itself must still be the complete, committed image.
+priv fn journal_extent(file: MainFile, original: u64, cold: bool) needs { Sql } fails { Error } {
+    if original * PAGE < IMAGE_BYTES { fail wrong() }
+    let last: Vec<u8> = [0]
+    let rc = Sql.read(file, mut last, (original * PAGE).to_i64() - 1)
+    if rc == 522 { fail wrong() }
+    if rc != 0 { fail sql_error(rc) }
+    if cold {
+        let past = Sql.read(file, mut last, (original * PAGE).to_i64())
+        if past == 0 { fail wrong() }
+        if past != 522 { fail sql_error(past) }
+    }
+}
+
+priv fn journal_record(record: [u8], original: u64, prefix: Vec<u8>) fails { Error } {
+    let number = journal_word(record, 0)
+    // The pending-byte page is SQLite's super-journal marker, never data.
+    if number == 0 || number == 0x40000000 / PAGE + 1 || number > original { fail wrong() }
+    let data = record[4..PAGE + 4]
+    if number == 1 { original_size(data, original)? }
+    if number == 1 || number == 2 {
+        // Substitute only this page into the proven prefix. Keep the exact
+        // identity policy (including its mutable offsets) in schema.blood.
+        let restored = prefix.clone()
+        let offset = (number - 1) * PAGE
+        for j in 0..PAGE { restored[offset + j] = data[j] }
+        match_prefix(restored, prefix)?
+    }
+}
+
+// A previous writer's unsynced *records* can extend past today's last
+// sector. A synced magic prefix, one damaged magic byte, or the journal's
+// size fields at their header offsets are evidence of a header instead.
+// Arbitrary overwritten bytes cannot be distinguished from stale payload.
+priv fn next_header(header: [u8], used: u64, original: u64, sector: u64) -> bool fails { Error } {
+    let matches = magic_matches(header, used)
+    if used == 28 && matches == 8 { return true }
+    if matches == used || matches >= 7 { fail wrong() }
+    let sizes = used >= 24 && journal_word(header, 16) == original && journal_word(header, 20) == sector
+    let geometry = used == 28 && journal_word(header, 20) == sector && journal_word(header, 24) == PAGE
+    if !sizes && !geometry { return false }
+    if used != 28 || !unsynced(header) { fail wrong() }
+    true
+}
+
+priv fn journal_segments(fd: i32, size: u64, first: Vec<u8>, live: bool, prefix: Vec<u8>, file: MainFile, deadline: i64) needs { Os, Sql } fails { Error } {
+    let header = first.clone()
+    let original = journal_word(header, 16)
+    let sector = journal_word(header, 20)
+    if sector < 32 || sector > 65536 { fail wrong() }
+    let power: u64 = 32
+    while power < sector { power = power * 2 }
+    if power != sector || journal_word(header, 24) != PAGE || size < sector { fail wrong() }
+    if !unsynced(header) && magic_matches(header, 8) != 8 { fail wrong() }
+    journal_extent(file, original, unsynced(header))?
+    let record: Vec<u8> = Vec.filled(PAGE + 8, 0)
+    let at: u64 = 0
+    let page_one = false
+    while at < size {
+        // A cache spill can sync more than one journal header. The next
+        // one starts at a sector boundary and has its own count and seed.
+        if at != 0 {
+            let used = journal_read(fd, at, mut header, deadline)?
+            if used < header.len() && used != size - at { fail wrong() }
+            if !next_header(header, used, original, sector)? { break }
+        }
+        if journal_word(header, 16) != original || journal_word(header, 20) != sector ||
+            journal_word(header, 24) != PAGE || size - at < sector { fail wrong() }
+        if live { break } // a RESERVED writer can still be appending
+        let cold = unsynced(header)
+        let count = journal_word(header, 8)
+        let seed = journal_word(header, 12)
+        at += sector
+        let remaining = size - at
+        if cold {
+            // There is no final count. Check identifiable before-images
+            // only to the first incomplete record or checksum mismatch.
+            count = remaining / record.len()
+        } else if count == 0xffffffff {
+            // Only the initial header can designate records through EOF.
+            if at != sector || remaining % record.len() != 0 { fail wrong() }
+            count = remaining / record.len()
+        }
+        if count > remaining / record.len() { fail wrong() }
+        for _ in 0..count {
+            if journal_read(fd, at, mut record, deadline)? != record.len() { fail wrong() }
+            if !journal_checksum(record, seed) {
+                if cold { break }
+                fail wrong()
+            }
+            journal_record(record, original, prefix)?
+            if !cold && journal_word(record, 0) == 1 { page_one = true }
+            at += record.len()
+        }
+        if cold { break }
+        // Check exactly the next contiguous slot *before* rounding up.
+        // A complete record under this segment's seed contradicts the
+        // count, even for nRec=0. A seed collision also fails closed.
+        if size - at >= record.len() {
+            if journal_read(fd, at, mut record, deadline)? != record.len() { fail wrong() }
+            if journal_checksum(record, seed) { fail wrong() }
+        }
+        if at % sector != 0 { at += sector - at % sector }
+    }
+    if !page_one { original_size(prefix, original)? }
+}
+
+// With SHARED held, an ordinary FULL writer can still hold RESERVED and
+// populate an unsynced (zero magic) journal. It cannot sync the header or
+// write main pages until EXCLUSIVE. Do not wait behind that writer on reads.
+// A nonzero header with a live reservation must wait for a new proof.
+priv fn check_journal(store: Store, file: MainFile, prefix: Vec<u8>, deadline: i64) -> bool needs { Os, Sql } fails { Error } {
+    let dir = directory(store.path, false)?
+    defer { let _ = Os.close(dir) }
+    if !has_journal(dir)? {
+        committed_base(file)?
+        return true
+    }
+    let fd = Os.open(dir, "blood.sqlite3-journal\u{0}", 0xa0000, 0, NO_LINKS)
+    if fd == -2 { return false } // concurrent DELETE, re-enter from SHARED
+    if fd < 0 { fail open_error(fd) }
+    defer { let _ = Os.close(fd) }
+    let (dev, ino, links) = metadata(fd, c"", 4096)?
+    if links == 0 { return false }
+    if links != 1 || (dev == store.files.dev && ino == store.files.ino) { fail wrong() }
+    let first: Vec<u8> = Vec.filled(28, 0)
+    let used = journal_read(fd, 0, mut first, deadline)?
+    let held: i32 = 0
+    if Sql.reserved(file, mut held) != 0 { fail io() }
+    let size = Os.seek(fd, 0, 2) // SEEK_END, independent of pread
+    if size < 0 { fail io() }
+    if size > MAX_SAFE { fail wrong() }
+    if used > size.to_u64() || (used < first.len() && used != size.to_u64()) { return false }
+    if held != 0 && used != 0 &&
+        (used < first.len() || !unsynced(first) || size.to_u64() < journal_word(first, 20)) { return false }
+    if used == 0 {
+        let pages = journal_word(prefix, 28)
+        original_size(prefix, pages)?
+        journal_extent(file, pages, true)?
+    } else {
+        if used != first.len() { fail wrong() }
+        single_database(fd, size.to_u64(), deadline)?
+        journal_segments(fd, size.to_u64(), first, held != 0, prefix, file, deadline)?
+    }
+    let (now_dev, now_ino, now_links) = metadata(dir, c"blood.sqlite3-journal", 256)?
+    if now_links > 1 { fail wrong() }
+    if now_links == 0 || now_dev != dev || now_ino != ino {
+        // A RESERVED owner can abandon a cold file while we hold SHARED.
+        // Changing a synced one would require EXCLUSIVE.
+        if used != 0 && !unsynced(first) { fail wrong() }
+        return false
+    }
+    true
+}

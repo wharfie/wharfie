@@ -1,0 +1,52 @@
+namespace controls
+
+// Separate read-only test process. The external driver owns the framed
+// verification-only transport; these probes take the raw witness bytes.
+priv fn read(args: Vec<str>) needs { stage.Files, ledger.Os, ledger.Sql, std.sys.Stdio } fails { ledger.Error, stage.Error, std.sys.IoError } {
+    let app = stage.offline()?
+    let bad = ledger.Error { code: "CONTROL" }
+    let path = stage.Files.env(c"WHARFIE_DATA_ROOT") ?? fail bad
+    let root = path.to_str() ?? fail bad
+    if args.len() == 0 && !ledger.preflight(root, app)? {
+        std.sys.Stdio.write_out(ledger.absent_json())?
+        return
+    }
+    let store = ledger.open(root, app, false)?
+    defer { ledger.close(store) }
+    let warm = args.len() == 1 && args[0] == "warm"
+    if warm {
+        let _ = ledger.snapshot_json(store, app)?
+        std.sys.Stdio.write_out("+")?
+        let b = std.bytes.Bytes.new()
+        if std.sys.Stdio.read_in_max(mut b, 1)? != 1 || (b.to_str() ?? "") != "G" { fail bad }
+    }
+    if args.len() == 0 || warm {
+        std.sys.Stdio.write_out(ledger.snapshot_json(store, app)?)?
+    } else if args.len() == 4 {
+        let number = std.num.parse_u64(args[3]) ?? fail bad
+        let expected = ledger.anchor(store, app, args[0], args[1], args[2], number.to_i64())?
+        let data = std.sys.Stdio.read_all_bytes(2097161)?
+        let observed = guard.Exit { leader_status: 0, stdout_ended: true, reporter_stopped: true, group_exited: true }
+        let _ = guard.verify(expected, data, observed)?
+        std.sys.Stdio.write_out("verified")?
+    } else { fail bad }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    provide { stage.Files, ledger.Os, ledger.Sql } {
+        try {
+            read(std.os.args())?
+            0u8
+        } catch {
+            stage.Error { code } => {
+                std.sys.Stdio.write_err_bytes("$code\n")?
+                1u8
+            }
+            ledger.Error { code } => {
+                std.sys.Stdio.write_err_bytes("$code\n")?
+                1u8
+            }
+            _ => ?
+        }
+    }
+}

@@ -1,0 +1,266 @@
+namespace ledger
+
+// Fold the ordered evidence first. Neither the mutable cursor nor an index
+// can select an activation, supply an output or certify an attempt.
+priv struct Invocation {
+    ordinal: u64
+    step: stage.Activation
+    input: str
+    status: str = "RUNNABLE"
+    generation: i64 = 0
+}
+
+priv struct Attempt {
+    invocation: str
+    id: str
+    generation: i64
+    epoch: i64
+    fence: str
+    status: str = "CLAIMED"
+    start: str = ""
+    digest: str = ""
+}
+
+priv struct Timer {
+    id: str = ""
+    continuation: str = ""
+    scheduled: i64 = -1
+    due: i64 = -1
+    fired: i64 = -1
+}
+
+priv struct Track {
+    revision: str
+    workflow: stage.Workflow
+    input: codec.Value
+    active: stage.Activation
+    ordinal: u64 = 0
+    seq: i64 = 1
+    epoch: i64
+    seal: str
+    status: str = "READY"
+    disposition: str = "ACTIVITY_RUNNABLE"
+    run_status: str = "RUNNING"
+    calls: Vec<Invocation>
+    attempts: Vec<Attempt>
+    timer: Timer
+    outputs: Vec<codec.Value>
+    settlements: i64 = 0
+}
+
+priv fn initial(app: stage.Stage, item: Intent, epoch: i64, seal: str) -> Track fails { Error } {
+    let d = stage.declaration(app) ?? fail corrupt()
+    let w = stage.workflow(d, item.workflow, item.name) ?? fail corrupt()
+    let first = stage.activate(w, 0) ?? fail corrupt()
+    let call = Invocation { ordinal: 0, step: first.clone(), input: item.selected.clone() }
+    Track {
+        revision: app.revision_id.clone(), workflow: move w, input: codec.decode(item.input) ?? fail corrupt(),
+        active: move first, epoch, seal: seal.clone(), calls: [move call], attempts: [],
+        timer: Timer {}, outputs: []
+    }
+}
+
+priv fn invocation_status(s: Track) -> str {
+    if s.active.delay_ms != 0 { return "" }
+    s.calls[s.calls.len() - 1].status.clone()
+}
+
+priv fn cursor_head(s: Track) -> Head {
+    let invocation = if s.active.delay_ms == 0 { s.active.target.id.clone() } else { "" }
+    Head {
+        run_id: s.workflow.run.id.clone(), sequence: s.seq,
+        continuation_id: s.active.continuation.id.clone(), invocation_id: move invocation
+    }
+}
+
+priv fn current_attempt(s: Track) -> Attempt fails { Error } {
+    if s.attempts.len() == 0 || (s.status != "CLAIMED" && s.status != "STARTED") { fail corrupt() }
+    s.attempts[s.attempts.len() - 1].clone()
+}
+
+priv fn attempt_body(a: Attempt) -> str {
+    let digest = codec.sha256_hex(a.fence)
+    "{\"attemptId\":\"${a.id}\",\"fenceDigest\":\"$digest\",\"generation\":${a.generation},\"invocationId\":\"${a.invocation}\"}"
+}
+
+priv fn start_body(s: Track, a: Attempt) -> str fails { Error } {
+    let input = s.calls[s.calls.len() - 1].input.clone()
+    let raw = "{\"activityId\":\"${s.active.activity_id}\",\"attemptId\":\"${a.id}\",\"caller\":$CALLER,\"fencingToken\":\"${a.fence}\",\"input\":$input,\"invocationId\":\"${a.invocation}\",\"protocol\":\"wharfie.activity\",\"protocolVersion\":1,\"revisionId\":\"${s.revision}\",\"runId\":\"${s.workflow.run.id}\",\"type\":\"start\"}"
+    let start = codec.decode(raw) ?? fail corrupt()
+    let bytes = guard.start_body(start) ?? fail corrupt()
+    std.text.from_utf8_slice(bytes) ?? fail corrupt()
+}
+
+priv fn timer_json(timer: Timer) -> str {
+    if timer.id == "" { return "null" }
+    let fired = if timer.fired < 0 { "null" } else { "${timer.fired}" }
+    "{\"dueAtUnixMs\":${timer.due},\"firedAtUnixMs\":$fired,\"scheduledAtUnixMs\":${timer.scheduled},\"timerId\":\"${timer.id}\"}"
+}
+
+// Each output belongs to the activation just acted on. A completed activity
+// and its timer, or a fire and the selected successor, share one decision.
+priv fn advance(mut s: Track, value: codec.Value, now: i64) fails { Error } {
+    s.outputs.push(value.clone())
+    let ordinal = s.ordinal + 1
+    if ordinal == s.workflow.count {
+        s.status = "COMPLETED"
+        s.disposition = "COMPLETED"
+        s.run_status = "COMPLETED"
+        return
+    }
+    let next = stage.activate(s.workflow, ordinal) ?? fail corrupt()
+    if next.delay_ms > 0 {
+        // Observation 1 retains one timer, including after consumption.
+        if s.timer.id != "" { fail corrupt() }
+        let delay = next.delay_ms.to_i64()
+        if delay > MAX_SAFE - now {
+            // ADR 0019: keep the verified completion and its cursor. On
+            // replay now is the sealed COMPLETED observation again.
+            s.status = "FAILED"
+            s.run_status = "FAILED"
+            s.disposition = "ACTIVITY_SUCCESSOR_FAILED"
+            return
+        }
+        s.timer = Timer {
+            id: next.target.id.clone(), continuation: next.continuation.id.clone(),
+            scheduled: now, due: now + delay
+        }
+        s.status = "WAITING"
+        s.disposition = "TIMER_WAITING"
+    } else {
+        let selected = stage.select_input(s.workflow, ordinal, s.input, s.outputs) ?? fail corrupt()
+        let call = Invocation { ordinal, step: next.clone(), input: canonical(selected)? }
+        s.calls.push(move call)
+        s.status = "READY"
+        s.disposition = "ACTIVITY_RUNNABLE"
+    }
+    s.ordinal = ordinal
+    s.active = move next
+}
+
+priv fn claimed(mut s: Track, owner: Owner, random: str) -> str fails { Error } {
+    if s.status != "READY" || !valid_id(random) || random == owner.session { fail corrupt() }
+    let i = s.calls.len() - 1
+    let generation = s.calls[i].generation + 1
+    let key = stage.attempt(s.active, generation.to_u64()) ?? fail corrupt()
+    let attempt = Attempt {
+        invocation: s.active.target.id.clone(), id: key.id.clone(), generation,
+        epoch: owner.epoch, fence: random.clone()
+    }
+    s.calls[i].generation = generation
+    s.calls[i].status = "RUNNING"
+    s.status = "CLAIMED"
+    s.disposition = "ACTIVITY_RUNNING"
+    let body = attempt_body(attempt)
+    s.attempts.push(move attempt)
+    move body
+}
+
+priv fn started(mut s: Track, epoch: i64, now: i64) -> str fails { Error } {
+    let a = current_attempt(s)?
+    if s.status != "CLAIMED" || a.epoch != epoch || now < s.timer.fired { fail corrupt() }
+    let raw = start_body(s, a)?
+    let start = codec.decode(raw) ?? fail corrupt()
+    let i = s.attempts.len() - 1
+    s.attempts[i].start = move raw
+    s.attempts[i].digest = guard.start_digest(start) ?? fail corrupt()
+    s.attempts[i].status = "STARTED"
+    s.status = "STARTED"
+    attempt_body(a)
+}
+
+priv fn abandoned(mut s: Track, epoch: i64) -> str fails { Error } {
+    let a = current_attempt(s)?
+    let had_start = s.status == "STARTED"
+    // An unstarted claim can be requeued only by its immediate replacement.
+    if epoch != a.epoch + 1 && !(had_start && epoch == a.epoch) { fail corrupt() }
+    let i = s.calls.len() - 1
+    let j = s.attempts.len() - 1
+    s.attempts[j].status = "ABANDONED"
+    if had_start {
+        s.status = "UNCERTAIN"
+        s.disposition = "ACTIVITY_UNCERTAIN"
+        s.run_status = "BLOCKED"
+        s.calls[i].status = "UNCERTAIN"
+    } else {
+        s.status = "READY"
+        s.disposition = "ACTIVITY_RUNNABLE"
+        s.calls[i].status = "RUNNABLE"
+    }
+    "{\"attemptId\":\"${a.id}\",\"invocationId\":\"${a.invocation}\",\"started\":$had_start}"
+}
+
+priv fn resolved(mut s: Track, epoch: i64, now: i64, kind: str, proof: guard.Verified) -> str fails { Error } {
+    let a = current_attempt(s)?
+    if s.status != "STARTED" || a.epoch != epoch || a.digest != proof.start_digest { fail corrupt() }
+    let terminal = label(proof.terminal, "type")?
+    let i = s.calls.len() - 1
+    let j = s.attempts.len() - 1
+    s.calls[i].status = kind.clone()
+    s.attempts[j].status = kind.clone()
+    s.settlements += 1
+    if kind == "FAILED" {
+        if terminal != "failed" && terminal != "protocol-failed" { fail corrupt() }
+        s.run_status = "FAILED"
+        s.status = "FAILED"
+        s.disposition = if terminal == "failed" { "FAILED" } else { "PROTOCOL_FAILED" }
+        let error = canonical(field(proof.terminal, "error")?)?
+        return "{\"attemptId\":\"${a.id}\",\"error\":$error,\"invocationId\":\"${a.invocation}\",\"type\":\"$terminal\"}"
+    }
+    if kind != "COMPLETED" || terminal != "completed" { fail corrupt() }
+    let value = field(proof.terminal, "result")?
+    let raw = canonical(value)?
+    advance(mut s, value, now)?
+    let timer = if s.status == "WAITING" { timer_json(s.timer) } else { "null" }
+    "{\"attemptId\":\"${a.id}\",\"invocationId\":\"${a.invocation}\",\"timer\":$timer,\"value\":$raw}"
+}
+
+priv fn fired(mut s: Track, now: i64) -> str fails { Error } {
+    if s.status != "WAITING" || now < s.timer.due || s.timer.fired != -1 { fail corrupt() }
+    let id = s.timer.id.clone()
+    let raw = "{\"dueAt\":${s.timer.due},\"firedAt\":$now,\"scheduledAt\":${s.timer.scheduled}}"
+    let value = codec.decode(raw) ?? fail corrupt()
+    s.timer.fired = now
+    advance(mut s, value, now)?
+    "{\"timerId\":\"$id\",\"value\":$raw}"
+}
+
+priv struct Fact {
+    kind: str
+    owner: Owner
+    now: i64
+    random: str = ""
+    evidence: Option<Evidence> = .None
+}
+
+// Event coordinates refer to the acted-on activation. The chain seals the
+// exact private evidence too, including otherwise insignificant whitespace.
+priv fn apply(mut s: Track, fact: Fact, id: str) -> str fails { Error } {
+    let epoch = fact.owner.epoch
+    if epoch < s.epoch || fact.now < 0 || fact.now > MAX_SAFE || s.seq >= MAX_SAFE { fail corrupt() }
+    let step = s.active.step_id.clone()
+    let ordinal = s.ordinal
+    let extra = ""
+    let body = match fact.kind {
+        "CLAIMED" => claimed(mut s, fact.owner, fact.random)?
+        "STARTED" => {
+            let value = started(mut s, epoch, fact.now)?
+            extra = current_attempt(s)?.digest.clone()
+            move value
+        }
+        "ABANDONED" => abandoned(mut s, epoch)?
+        "TIMER_FIRED" => fired(mut s, fact.now)?
+        "COMPLETED" | "FAILED" => {
+            let checked = fact.evidence ?? fail corrupt()
+            extra = checked.raw_digest.clone()
+            resolved(mut s, epoch, fact.now, fact.kind, checked.proof)?
+        }
+        _ => fail corrupt()
+    }
+    s.seq += 1
+    s.epoch = epoch
+    let link = "${s.seal}\u{0}$id\u{0}${s.seq}\u{0}${fact.kind}\u{0}${fact.now}\u{0}$epoch\u{0}${fact.owner.session}"
+    let digest = codec.sha256_hex("$link\u{0}$step\u{0}$ordinal\u{0}$body\u{0}$extra")
+    s.seal = "$id:$digest"
+    move body
+}
