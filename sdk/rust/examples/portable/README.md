@@ -52,20 +52,25 @@ handlers, remember:
 
 Build an `Application` from `wharfie_app::portable` in a separate program and
 print its `descriptor()`. That is the part of the descriptor that doesn't
-depend on an engine, a target or the built files. To see one, run
-`echo '{}' | declare m1`. The program reads contract fields to replace from
-stdin, and `{}` replaces none.
+depend on an engine, a target or the built files. Print its `to_string()` and
+nothing else, not even a newline: that text has a limit of 1 MiB.
 
 `declare local` adds signals, activity timeouts and more capabilities. These
 are test data for the SDK. No profile accepts them yet.
 
 ## Build and check
 
-Build on Linux x64 with glibc. `rust-toolchain.toml` selects the compiler:
+Build on Linux x64 with glibc. `rust-toolchain.toml` selects the compiler. The
+second command prints the descriptor. It reads contract fields to replace from
+stdin, and `{}` replaces none:
 
 ```sh
 cargo build --locked --release
+echo '{}' | target/release/declare m1
 ```
+
+`cargo test --locked --release` checks the limits and the repeated names that
+the kit doesn't.
 
 The [SDK kit](../../../../conformance/v1/sdk/README.md) tests both programs
 without an engine. It needs Python 3.11 or later, and copies of the programs
@@ -82,7 +87,7 @@ python3 -ISB conformance/v1/sdk/kit.py check --sdk rust \
 
 Take the two digests from a separate build, not from the files you are
 checking. [CI](../../../../.github/workflows/portable-sdk-rust.yml) builds
-twice for this. It also checks that the handler contains nothing from
+twice for this. It also checks that neither program contains anything from
 `wharfie-resident`.
 
 The kit doesn't start an engine. It says nothing about durable timers,

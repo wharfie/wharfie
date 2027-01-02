@@ -194,7 +194,10 @@ enum Pause {
 fn sleep_past_deadline(ctx: &Context) {
     let deadline = ctx.invocation().deadline_unix_ms.unwrap_or_default();
     let end = UNIX_EPOCH + Duration::from_millis(deadline + 25);
-    thread::sleep(end.duration_since(SystemTime::now()).unwrap_or_default());
+    // The clock can be set back during a sleep.
+    while let Ok(left) = end.duration_since(SystemTime::now()) {
+        thread::sleep(left);
+    }
 }
 
 fn pause(mode: Pause, ctx: &Context) -> Result<&'static str, Error> {

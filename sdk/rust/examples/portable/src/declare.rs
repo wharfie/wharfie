@@ -11,8 +11,10 @@ use std::process::ExitCode;
 use serde_json::{Map, Value, json};
 use wharfie_app::portable::{self, Application, Input, Step, Workflow};
 
-/// Names the kit's status for a refused declaration.
+/// The kit's status for a refused declaration.
 const REFUSED: u8 = 64;
+/// The kit's limit for everything that this program prints.
+const MAX_BYTES: usize = 1024 * 1024;
 
 fn application(app_id: &str, activities: &[&str], plans: Vec<(&str, Vec<Step>)>) -> Application {
     Application {
@@ -113,30 +115,41 @@ fn replace(contract: Value, changes: &str) -> Result<String, serde_json::Error> 
     Ok(format!("{}{comma}{}", &kept[..kept.len() - 1], &changes[1..]))
 }
 
-fn declare() -> Result<Value, Box<dyn Error>> {
-    let profile = env::args().nth(1).unwrap_or_default();
-    let (app, fixed) = match profile.as_str() {
-        "m1" => (steady_file(), portable::m1_timer()),
-        "local" => example(),
-        _ => return Err("expected m1 or local".into()),
+fn declare() -> Result<String, Box<dyn Error>> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let m1 = match args.as_slice() {
+        [profile] if profile == "m1" => true,
+        [profile] if profile == "local" => false,
+        _ => return Err("expected only m1 or local".into()),
+    };
+    let (app, fixed) = if m1 {
+        (steady_file(), portable::m1_timer())
+    } else {
+        example()
     };
     let changes = io::read_to_string(io::stdin())?;
     let contract = replace(app.contract(&fixed)?, &changes)?;
     let app = Application::from_contract(contract.as_bytes(), &fixed)?;
-    if profile == "m1" {
-        return Ok(app.descriptor()?);
+    if m1 {
+        return Ok(app.descriptor()?.to_string());
     }
-    Ok(json!({
+    let example = json!({
         "kind": "wharfie.sdk.example",
         "exampleVersion": 1,
         "contract": app.contract(&fixed)?,
-    }))
+    });
+    let text = example.to_string();
+    if text.len() > MAX_BYTES {
+        return Err("the example exceeds 1 MiB".into());
+    }
+    Ok(text)
 }
 
 fn main() -> ExitCode {
     match declare() {
         Ok(declaration) => {
-            println!("{declaration}");
+            // A newline would count towards the limit.
+            print!("{declaration}");
             ExitCode::SUCCESS
         }
         Err(error) => {

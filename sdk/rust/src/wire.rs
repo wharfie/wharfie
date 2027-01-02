@@ -166,6 +166,9 @@ impl Controls {
             if writable {
                 let next = &rest[..rest.len().min(PIPE_BUF)];
                 let n = retry_on_intr(|| write(output, next))?;
+                if n == 0 {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
                 rest = &rest[n..];
             }
         }

@@ -45,7 +45,7 @@ jobs:
           mkdir "$RUNNER_TEMP/source" "$RUNNER_TEMP/programs"
           git archive "$CANDIDATE_SHA" sdk/rust | tar -x -C "$RUNNER_TEMP/source"
           echo "EXAMPLE=$RUNNER_TEMP/source/sdk/rust/examples/portable" >> "$GITHUB_ENV"
-      - name: Build both programs twice from the lock
+      - name: Build both programs twice from the lock, once as the guide says
         shell: bash
         run: |
           cd "$EXAMPLE"
@@ -53,36 +53,54 @@ jobs:
           rustc --version --verbose
           cargo fmt --check
           cargo fetch --locked
-          for build in recorded checked; do
-            cargo build --locked --offline --release --target-dir "$RUNNER_TEMP/$build"
-          done
-          cargo clippy --locked --offline --all-targets -- -D warnings
+          cargo build --locked --offline --release --target-dir "$RUNNER_TEMP/recorded"
+          # Run the guide's first shell block. Its last command prints a descriptor.
+          awk '/^```sh$/ {on = 1; next} /^```$/ && on {exit} on' README.md | tee "$RUNNER_TEMP/guide.sh"
+          bash -e -o pipefail "$RUNNER_TEMP/guide.sh" > "$RUNNER_TEMP/descriptor"
+          grep -F '"kind":"wharfie.portable.descriptor"' "$RUNNER_TEMP/descriptor"
           for program in declare handler; do
-            # Cargo hard-links its output. Record one build and check the other.
+            # Cargo hard-links its output. Record one build and check the guide's.
             sha256sum < "$RUNNER_TEMP/recorded/release/$program" | cut -d' ' -f1 > "$RUNNER_TEMP/$program.sha256"
-            install -m 0755 "$RUNNER_TEMP/checked/release/$program" "$RUNNER_TEMP/programs/$program"
+            install -m 0755 "target/release/$program" "$RUNNER_TEMP/programs/$program"
             echo "$program: $(cat "$RUNNER_TEMP/$program.sha256")" | tee -a "$GITHUB_STEP_SUMMARY"
           done
           echo "Cargo.lock: $(sha256sum < Cargo.lock | cut -d' ' -f1)" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Check that the handler contains no resident
+      - name: Lint the example and test its declaration program
+        run: |
+          cd "$EXAMPLE"
+          cargo clippy --locked --offline --all-targets -- -D warnings
+          cargo test --locked --offline --release
+      - name: Check that neither program contains the resident
         shell: bash
         run: |
           crates() {
-            cargo tree --locked --target all --edges normal,build --prefix none --format '{p}' "$@" \
-              | cut -d' ' -f1 | sort -u
+            cargo tree --locked --target all --edges normal,build --prefix none --format '{p} {f}' "$@" | sort -u
           }
-          crates --manifest-path "$EXAMPLE/Cargo.toml" > "$RUNNER_TEMP/handler-crates"
+          absent() {
+            # 1 means no match. An error gives 2.
+            local status=0
+            grep "$@" || status=$?
+            test "$status" = 1
+          }
+          crates --manifest-path "$EXAMPLE/Cargo.toml" > "$RUNNER_TEMP/example-crates"
           crates --manifest-path sdk/rust/Cargo.toml --package steady-file-example \
             --features resident > "$RUNNER_TEMP/resident-crates"
-          nm -C "$RUNNER_TEMP/programs/handler" > "$RUNNER_TEMP/handler-symbols"
-          # Both queries must find what is there before an absence means anything.
-          grep -Fx wharfie-resident "$RUNNER_TEMP/resident-crates"
-          grep -Fx wharfie-app "$RUNNER_TEMP/handler-crates"
-          grep -m 1 wharfie_app "$RUNNER_TEMP/handler-symbols"
-          if grep -i -E 'wharfie.resident|sqlite' "$EXAMPLE/Cargo.lock" \
-            "$RUNNER_TEMP/handler-crates" "$RUNNER_TEMP/handler-symbols"; then
-            exit 1
-          fi
+          # Each query must find what is there before an absence means anything.
+          grep '^wharfie-resident ' "$RUNNER_TEMP/resident-crates"
+          grep '^wharfie-app ' "$RUNNER_TEMP/example-crates"
+          grep '^serde_json .*float_roundtrip' "$RUNNER_TEMP/example-crates"
+          absent -i -E 'wharfie.resident|sqlite' "$EXAMPLE/Cargo.lock" "$RUNNER_TEMP/example-crates"
+          # These make serde_json read some ordinary objects as other JSON.
+          absent -E '^serde_json .*(raw_value|arbitrary_precision)' "$RUNNER_TEMP/example-crates"
+          for program in declare handler; do
+            nm -C "$RUNNER_TEMP/programs/$program" > "$RUNNER_TEMP/symbols"
+            grep -m 1 wharfie_app "$RUNNER_TEMP/symbols"
+            absent -i -E 'wharfie.resident|sqlite' "$RUNNER_TEMP/symbols"
+            readelf -d "$RUNNER_TEMP/programs/$program" | grep -F '(NEEDED)' | tee "$RUNNER_TEMP/libraries"
+            grep -F '[libc.so.6]' "$RUNNER_TEMP/libraries"
+            # Allow only the C library and the compiler's unwinder.
+            absent -v -E '\[(libc|libm|libgcc_s|ld-linux-x86-64)\.so\.[0-9]+\]' "$RUNNER_TEMP/libraries"
+          done
       - name: Run the SDK kit on both programs
         shell: bash
         run: |

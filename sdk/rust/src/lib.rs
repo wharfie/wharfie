@@ -268,11 +268,11 @@ impl App {
     /// - The roles are `cli`, `mapper` and `activity`. So the CLI's children
     ///   inherit `WHARFIE_NATIVE_MODE` too. Remove it before you start another
     ///   Wharfie program from the CLI, because today's programs refuse `cli`.
-    /// - A mapper sends one framed reply. If it returns an error, the program
-    ///   exits with status 2.
-    /// - A number that a double would round is refused. Each input, result,
-    ///   set of log fields and set of error details has at most 64 levels of
-    ///   nesting.
+    /// - A mapper sends one framed reply. If it returns an error, or a value
+    ///   that can't be sent, the program sends nothing and exits with status 2.
+    /// - A number from the host that a double would round is refused. Each
+    ///   input, result, set of log fields and set of error details has at most
+    ///   64 levels of nesting.
     /// - If the first frame is invalid, the program sends nothing and exits
     ///   with status 64 before any handler runs.
     /// - [`Context::log`] still works after a cancellation, for cleanup, and
@@ -332,6 +332,9 @@ impl App {
     }
 }
 
+/// The portable contract's status for arguments that give no workflow input.
+const NO_INPUT: u8 = 2;
+
 fn map(mapper: Option<Mapper>, args: Vec<OsString>, portable: bool) -> Result<ExitCode, String> {
     let mapper = mapper.ok_or("this program has no argument mapper")?;
     let mut output = wire::take_stdout().map_err(|error| error.to_string())?;
@@ -340,14 +343,17 @@ fn map(mapper: Option<Mapper>, args: Vec<OsString>, portable: bool) -> Result<Ex
         Err(error) => {
             // The person who typed these arguments reads this.
             _ = writeln!(io::stderr(), "{error}");
-            return Ok(ExitCode::from(if portable { 2 } else { 1 }));
+            return Ok(ExitCode::from(if portable { NO_INPUT } else { 1 }));
         }
     };
     let sent = if portable {
-        let bytes = json::within_depth(&input, protocol::MAX_PORTABLE_DEPTH)
+        let reply = json::within_depth(&input, protocol::MAX_PORTABLE_DEPTH)
             .then(|| serde_json::json!({"processVersion": 1, "input": input}))
-            .and_then(|reply| json::encode(&reply))
-            .ok_or("workflow input exceeds 1 MiB or 64 levels")?;
+            .and_then(|reply| json::encode(&reply));
+        let Some(bytes) = reply else {
+            report("workflow input exceeds 1 MiB or 64 levels");
+            return Ok(ExitCode::from(NO_INPUT));
+        };
         wire::send(&output, &bytes)
     } else {
         let bytes = json::encode(&input).ok_or("workflow input exceeds 1 MiB")?;

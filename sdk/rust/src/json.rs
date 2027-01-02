@@ -357,16 +357,17 @@ mod tests {
         ] {
             assert_eq!(decode_exact(text.as_bytes()), Some(number), "{text}");
         }
-        for text in [
-            "0.10000000000000001",
-            "1.0000000000000001",
-            "1e-324",
-            "1e-400",
-            "1e-99999999999",
-            "-0.000e+2",
-            "9007199254740992.0",
+        for (text, rounded) in [
+            ("0.10000000000000001", true),
+            ("1.0000000000000001", true),
+            ("1e-324", true),
+            ("1e-400", true),
+            ("1e-99999999999", true),
+            ("-0.000e+2", false),
+            ("9007199254740992.0", false),
         ] {
             let nested = format!(r#"{{"0.1\\":["\"0.1",0.1, {text} ]}}"#);
+            assert_eq!(decode(nested.as_bytes()).is_some(), rounded, "{text}");
             assert_eq!(decode_exact(nested.as_bytes()), None, "{text}");
         }
         // Digits in a string are not a number.

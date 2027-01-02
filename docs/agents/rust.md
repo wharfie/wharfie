@@ -26,7 +26,8 @@ in `src/portable.rs`. Nothing else may select it: keep every other caller's
 bytes, statuses and limits the same. Its [locked example](../../sdk/rust/examples/portable/README.md)
 is a separate Cargo workspace. The [SDK kit](../../conformance/v1/sdk/README.md)
 judges it in `.github/workflows/portable-sdk-rust.yml`. Never adjust the kit
-or its expectations to fit the SDK.
+or its expectations to fit the SDK. `tests/portable.test.mjs` covers the mapper
+replies that the example can't produce.
 
 Keep native fixture default features independent of SDK all-feature tests.
 Use `--workspace --exclude resident-apps` for SDK-wide runs. For changes to

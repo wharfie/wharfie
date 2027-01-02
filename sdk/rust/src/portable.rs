@@ -27,7 +27,7 @@
 //!     activities: vec!["capture".into(), "verify".into()],
 //!     workflows: BTreeMap::from([("check".into(), check)]),
 //! };
-//! println!("{}", app.descriptor()?);
+//! print!("{}", app.descriptor()?);
 //! # Ok::<(), serde_json::Error>(())
 //! ```
 use std::collections::BTreeMap;
@@ -234,7 +234,8 @@ impl Application {
     }
 
     /// Read a whole contract that was written as JSON. Its other fields must
-    /// be exactly `fixed`. Nothing is ignored, converted or filled in.
+    /// be exactly `fixed`. Nothing is ignored, converted or filled in. This
+    /// accepts the same steps as [`Self::contract`].
     pub fn from_contract(contract: &[u8], fixed: &Map<String, Value>) -> Result<Self, Error> {
         let written = json::decode_exact(contract).ok_or_else(|| Error::custom(INEXACT))?;
         let app = Self::deserialize(&written)?;
@@ -247,6 +248,9 @@ impl Application {
 
     /// Compile the descriptor for the `m1.timer.v1` profile. It has no engine,
     /// source locks or files yet: a builder adds those, and nothing else.
+    ///
+    /// Its `to_string()` is at most 1 MiB. Write exactly that text, because
+    /// even a final newline can exceed the limit.
     pub fn descriptor(&self) -> Result<Value, Error> {
         let contract = self.contract(&m1_timer())?;
         let mut steps = self.workflows.values().flat_map(|workflow| &workflow.steps);
@@ -272,12 +276,16 @@ impl Application {
 mod tests {
     use super::*;
 
-    fn read(steps: Value) -> Result<Application, Error> {
+    fn contract(workflow: Value) -> Value {
         let mut contract = m1_timer();
         contract.insert("appId".into(), "app".into());
         contract.insert("activities".into(), json!(["go"]));
-        contract.insert("workflows".into(), json!({"main": {"steps": steps}}));
-        Application::from_contract(Value::from(contract).to_string().as_bytes(), &m1_timer())
+        contract.insert("workflows".into(), json!({"main": workflow}));
+        contract.into()
+    }
+
+    fn read(workflow: Value) -> Result<Application, Error> {
+        Application::from_contract(contract(workflow).to_string().as_bytes(), &m1_timer())
     }
 
     #[test]
@@ -288,22 +296,27 @@ mod tests {
             "activity": "go",
             "input": {"kind": "literal", "value": {"n": [1.5, null]}}
         });
-        let app = read(json!([step])).unwrap();
+        let app = read(json!({"steps": [step]})).unwrap();
         let descriptor = app.descriptor().unwrap();
         let steps = &descriptor["contract"]["workflows"]["main"]["steps"];
         assert_eq!(steps, &json!([step]));
 
-        // Serde alone would accept each of these.
-        for (field, value) in [
-            ("retry", json!({})),
-            ("timeoutMs", Value::Null),
-            ("input", json!({"kind": "workflow-input", "step": "b"})),
-        ] {
+        let with = |field: &str, value: Value| {
             let mut step = step.clone();
             step[field] = value;
-            assert!(read(json!([step])).is_err(), "{field}");
+            json!({"steps": [step]})
+        };
+        for workflow in [
+            with("retry", json!({})),
+            with("timeoutMs", Value::Null),
+            with("input", json!({"kind": "workflow-input", "step": "b"})),
+            json!([[step]]),
+        ] {
+            // Serde alone accepts this, and loses how it was written.
+            let parsed = Application::deserialize(contract(workflow.clone()));
+            assert!(parsed.is_ok(), "{workflow}");
+            assert!(read(workflow.clone()).is_err(), "{workflow}");
         }
-        assert!(read(json!([["timer", "a", 1]])).is_err());
         assert!(Application::from_contract(b"{}", &m1_timer()).is_err());
     }
 
@@ -319,7 +332,7 @@ mod tests {
                 "timeoutMs": 1
             }),
         ] {
-            let app = read(json!([step])).unwrap();
+            let app = read(json!({"steps": [step]})).unwrap();
             assert!(app.descriptor().is_err(), "{step}");
         }
     }
@@ -330,7 +343,7 @@ mod tests {
             let input = json!({"kind": "literal", "value": "x".repeat(length)});
             let step = json!({"id": "a", "kind": "activity", "activity": "go", "input": input});
             // The contract alone still fits.
-            read(json!([step])).unwrap().descriptor()
+            read(json!({"steps": [step]})).unwrap().descriptor()
         };
         let room = json::MAX_BYTES - compile(0).unwrap().to_string().len();
         let largest = compile(room).unwrap().to_string();
