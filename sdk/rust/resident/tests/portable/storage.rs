@@ -301,6 +301,38 @@ fn concurrent_readers_wait_for_the_committed_prefix_during_growth() -> Result<()
 
 #[test]
 #[ignore = "requires the hosted native witness"]
+fn a_negative_authority_epoch_is_damage_to_every_command_on_both_builds() -> Result<()> {
+    for program in [ENGINE, &env::var("PORTABLE_RELEASE")?] {
+        let t = Trial::stage(program)?;
+        let root = t.root("negative-epoch")?;
+        t.start(&root)?;
+        let path = root.join("portable-rust/ledger");
+        // The binding still matches, so this is our own damaged record.
+        let db = Connection::open(&path)?;
+        db.execute_batch("UPDATE authority SET epoch=-1")?;
+        drop(db);
+        let changed = fs::read(&path)?;
+        let commands: [&[&str]; 5] = [
+            &["inspect", "--name", "run", "--json"],
+            &["output", "--name", "run", CONFIRM, "--json"],
+            &["worker", "--slots", "1", "--json"],
+            &["worker", "--slots", "1", "--takeover", "1", "--json"],
+            &["drain", "--epoch", "1", "--json"],
+        ];
+        for args in commands {
+            refused(&mut t.engine(&root, args), 6, "INTEGRITY")?;
+        }
+        for name in ["run", "fresh"] {
+            refused(&mut t.submit(&root, name), 6, "INTEGRITY")?;
+        }
+        refused(&mut t.command(&root, Path::new(READER)), 6, "INTEGRITY")?;
+        ensure!(fs::read(&path)? == changed, "repaired invalid authority");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the hosted native witness"]
 fn an_outstanding_delivery_must_belong_to_the_current_nonidle_epoch() -> Result<()> {
     let t = Trial::new()?;
     for (case, boundary) in [("pre-start-01", "claimed"), ("lost-start-01", "started")] {

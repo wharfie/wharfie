@@ -450,7 +450,65 @@ fn connect(
 mod tests {
     use super::*;
     use crate::portable::diagnostic;
+    use rusqlite::ffi;
     use std::os::unix::fs::PermissionsExt;
+
+    thread_local! {
+        // How many reads of a stored column succeed, then what fails the rest.
+        static STORED: Cell<(usize, libc::c_int)> = const { Cell::new((usize::MAX, 0)) };
+    }
+
+    // SQLite returns this code from the statement, as for a failed page.
+    unsafe extern "C" fn stored(
+        ctx: *mut ffi::sqlite3_context,
+        _: libc::c_int,
+        args: *mut *mut ffi::sqlite3_value,
+    ) {
+        let (left, code) = STORED.get();
+        if left == 0 {
+            // SAFETY: SQLite owns the live result context for this call.
+            unsafe { ffi::sqlite3_result_error_code(ctx, code) }
+        } else {
+            STORED.set((left - 1, code));
+            // SAFETY: as above, and it registers exactly one argument.
+            unsafe { ffi::sqlite3_result_value(ctx, *args) }
+        }
+    }
+
+    // Shadow a table on this connection only. Every other statement and
+    // connection still sees the real committed rows.
+    fn shadow(db: &Connection, view: &str) -> Result<()> {
+        // SAFETY: register a static callback for one argument on this test
+        // connection only. No application pointer or borrowed data escapes.
+        let rc = unsafe {
+            ffi::sqlite3_create_function_v2(
+                db.handle(),
+                c"stored".as_ptr(),
+                1,
+                ffi::SQLITE_UTF8,
+                std::ptr::null_mut(),
+                Some(stored),
+                None,
+                None,
+                None,
+            )
+        };
+        assert_eq!(rc, ffi::SQLITE_OK);
+        db.execute_batch(view)?;
+        Ok(())
+    }
+
+    const PENDING: &str = "CREATE TEMP VIEW pending AS
+        SELECT name,stored(seq) AS seq,phase,due_ms,work FROM main.pending";
+    const AUTHORITY: &str = "CREATE TEMP VIEW authority AS
+        SELECT slot,revision,stored(epoch) AS epoch,mode,owner,session FROM main.authority";
+
+    fn sqlite_code(error: &anyhow::Error) -> Option<libc::c_int> {
+        error
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error)
+            .map(|e| e.extended_code)
+    }
 
     #[test]
     fn a_republished_journal_must_be_opened_and_checked_afresh() -> Result<()> {
@@ -596,43 +654,17 @@ mod tests {
 
     #[test]
     fn a_failed_projection_read_after_the_admission_seal_is_io() -> Result<()> {
-        use rusqlite::ffi;
-
-        unsafe extern "C" fn fail_read(
-            ctx: *mut ffi::sqlite3_context,
-            _: libc::c_int,
-            _: *mut *mut ffi::sqlite3_value,
-        ) {
-            // SAFETY: SQLite owns the live result context for this call.
-            unsafe { ffi::sqlite3_result_error_code(ctx, ffi::SQLITE_IOERR_READ) }
-        }
-
         let root = tempfile::tempdir()?;
         let (d, mut store, _) = active_store(root.path())?;
-        // SAFETY: register a static, zero-argument callback on this test
-        // connection only. No application pointer or borrowed data escapes.
-        let rc = unsafe {
-            ffi::sqlite3_create_function_v2(
-                store.0.handle(),
-                c"fail_read".as_ptr(),
-                0,
-                ffi::SQLITE_UTF8,
-                std::ptr::null_mut(),
-                Some(fail_read),
-                None,
-                None,
-                None,
-            )
-        };
-        assert_eq!(rc, ffi::SQLITE_OK);
         // Shadow only the projection read. Authority, seal and event
         // replay still see the real committed rows.
         AFTER_ADMISSION_COMMIT.set(Some(|db, _, _| {
-            db.execute_batch(
+            STORED.set((0, ffi::SQLITE_IOERR_READ));
+            shadow(
+                db,
                 "CREATE TEMP VIEW projections AS
-                 SELECT name,fail_read() AS data,chain FROM main.projections",
-            )?;
-            Ok(())
+                 SELECT name,stored(data) AS data,chain FROM main.projections",
+            )
         }));
         let request = d.request("live", "check", Value::Null)?;
         for error in [
@@ -640,17 +672,188 @@ mod tests {
             read(&mut store, &d, "live", false).unwrap_err(),
             admit(&mut store, &d, "live", request.clone()).unwrap_err(),
         ] {
-            assert_eq!(
-                error
-                    .downcast_ref::<rusqlite::Error>()
-                    .and_then(rusqlite::Error::sqlite_error_code),
-                Some(rusqlite::ErrorCode::SystemIoFailure)
-            );
+            assert_eq!(sqlite_code(&error), Some(ffi::SQLITE_IOERR_READ));
             assert_eq!(diagnostic(&error), (6, "IO"));
         }
         store.0.execute_batch("DROP VIEW temp.projections")?;
         assert_eq!(admit(&mut store, &d, "live", request)?["replayed"], true);
         assert_eq!(checked(&store.0, &d, "live")?.run.seq, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn no_failed_read_of_the_fence_makes_its_worker_stale() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (d, mut store, active) = active_store(root.path())?;
+        let (h, _) = start_attempt(&mut store, &d, active.row.epoch)?;
+        for (table, view) in [("pending", PENDING), ("authority", AUTHORITY)] {
+            shadow(&store.0, view)?;
+            for (code, class) in [
+                (ffi::SQLITE_IOERR_READ, "IO"),
+                (ffi::SQLITE_CANTOPEN, "IO"),
+                (ffi::SQLITE_CORRUPT, "INTEGRITY"),
+                (ffi::SQLITE_NOTADB, "INTEGRITY"),
+            ] {
+                // Fail each read in turn until none is left to fail.
+                let mut passed = 0;
+                loop {
+                    STORED.set((passed, code));
+                    let tx = store.0.transaction()?;
+                    let Err(error) = worker::fenced(&tx, &d, &active, &h.run) else {
+                        break;
+                    };
+                    assert_eq!(sqlite_code(&error), Some(code), "{table} {passed}");
+                    assert_eq!(diagnostic(&error), (6, class), "{table} {passed}");
+                    passed += 1;
+                }
+                // The verified row and then the comparison both need it.
+                assert!(passed >= 2, "{table}");
+            }
+            store.0.execute_batch(&format!("DROP VIEW temp.{table}"))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_report_is_stale_only_after_a_completed_comparison() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (d, mut store, active) = active_store(root.path())?;
+        let (h, _) = start_attempt(&mut store, &d, active.row.epoch)?;
+        let run = &h.run;
+        let report = worker::Submission::for_run(run)?;
+        for (table, view) in [("pending", PENDING), ("authority", AUTHORITY)] {
+            shadow(&store.0, view)?;
+            for passed in 0..2 {
+                STORED.set((passed, ffi::SQLITE_IOERR_READ));
+                let result = worker::settle(&mut store, &d, &active, run, &report, None);
+                let error = result.err().context("settled without its fence")?;
+                assert_eq!(sqlite_code(&error), Some(ffi::SQLITE_IOERR_READ));
+                assert_eq!(diagnostic(&error), (6, "IO"), "{table} {passed}");
+            }
+            store.0.execute_batch(&format!("DROP VIEW temp.{table}"))?;
+        }
+
+        // The authority still matches. Losing the run or its queue entry
+        // cannot mean that another writer took it over.
+        for damage in [
+            "CREATE TEMP VIEW runs AS SELECT * FROM main.runs WHERE 0",
+            "CREATE TEMP VIEW pending AS SELECT * FROM main.pending WHERE 0",
+            "CREATE TEMP VIEW pending AS
+             SELECT name,seq+1 AS seq,phase,due_ms,work FROM main.pending",
+        ] {
+            store.0.execute_batch(damage)?;
+            let result = worker::settle(&mut store, &d, &active, run, &report, None);
+            let error = result.err().context("settled a damaged run")?;
+            assert_eq!(diagnostic(&error), (6, "INTEGRITY"), "{damage}");
+            let table = damage.split_whitespace().nth(3).context("no table")?;
+            store.0.execute_batch(&format!("DROP VIEW temp.{table}"))?;
+        }
+
+        // Intact rows that no longer match are an authentic stale report.
+        let mut behind = run.clone();
+        behind.seq -= 1;
+        let mut other = active.clone();
+        other.session = Some(nonce(&store.0)?);
+        for (owner, run) in [(&active, &behind), (&other, run)] {
+            let result = worker::settle(&mut store, &d, owner, run, &report, None);
+            let error = result.err().context("settled a stale report")?;
+            assert_eq!(diagnostic(&error), (4, "STALE_EPOCH"));
+        }
+        assert_eq!(checked(&store.0, &d, "run")?.chain, h.chain);
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        let next = active.acquire(&tx)?;
+        let mut lost = checked_for(&tx, &d, "run", &active)?;
+        lost.publish(&tx, Change::Abandon, &[], next.row.epoch, 3)?;
+        commit(tx, &d.id, None)?;
+        let result = worker::settle(&mut store, &d, &active, run, &report, None);
+        let error = result.err().context("settled after a takeover")?;
+        assert_eq!(diagnostic(&error), (4, "STALE_EPOCH"));
+        assert_eq!(checked(&store.0, &d, "run")?.chain, lost.chain);
+        Ok(())
+    }
+
+    #[cfg(all(feature = "portable-test", debug_assertions))]
+    #[test]
+    fn a_storage_failure_cannot_pass_for_a_rejected_stale_binding() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (d, mut store, active) = active_store(root.path())?;
+        let (h, _) = start_attempt(&mut store, &d, active.row.epoch)?;
+        // Another epoch or session is refused on the authority row alone.
+        let owner = ["stale-epoch", "stale-session"];
+        let report = [
+            "stale-head",
+            "stale-attempt",
+            "stale-generation",
+            "stale-fence",
+        ];
+        for inject in owner.into_iter().chain(report) {
+            worker::challenge(&mut store, &d, &active, &h.run, inject, None)?;
+            assert_eq!(checked(&store.0, &d, "run")?.chain, h.chain);
+        }
+        let mut credited = |view: &str, reads: usize, inject: &str| -> Result<()> {
+            shadow(&store.0, view)?;
+            for passed in 0..reads {
+                STORED.set((passed, ffi::SQLITE_IOERR_READ));
+                let result = worker::challenge(&mut store, &d, &active, &h.run, inject, None);
+                let error = result.err().context("credited a storage failure")?;
+                assert_eq!(sqlite_code(&error), Some(ffi::SQLITE_IOERR_READ));
+                assert_eq!(diagnostic(&error), (6, "IO"), "{inject} {passed}");
+            }
+            let table = view.split_whitespace().nth(3).context("no table")?;
+            store.0.execute_batch(&format!("DROP VIEW temp.{table}"))?;
+            Ok(())
+        };
+        for inject in owner {
+            credited(AUTHORITY, 1, inject)?;
+        }
+        for inject in report {
+            credited(AUTHORITY, 2, inject)?;
+            credited(PENDING, 2, inject)?;
+        }
+        assert_eq!(checked(&store.0, &d, "run")?.chain, h.chain);
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_authority_row_is_not_unavailable_storage() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (d, mut store, active) = active_store(root.path())?;
+        shadow(&store.0, AUTHORITY)?;
+        for (code, class) in [
+            (ffi::SQLITE_CORRUPT, "INTEGRITY"),
+            (ffi::SQLITE_NOTADB, "INTEGRITY"),
+            (ffi::SQLITE_IOERR_READ, "IO"),
+            (ffi::SQLITE_BUSY, "IO"),
+        ] {
+            STORED.set((0, code));
+            let error = Authority::read(&store.0, &d.id)
+                .err()
+                .context("accepted an unreadable authority")?;
+            assert_eq!(sqlite_code(&error), Some(code));
+            assert_eq!(diagnostic(&error), (6, class));
+        }
+        store.0.execute_batch("DROP VIEW temp.authority")?;
+        assert!(Authority::read(&store.0, &d.id)? == active);
+
+        // Another owner's row is readable, so it stays a foreign store.
+        store
+            .0
+            .execute_batch("UPDATE authority SET revision='other'")?;
+        let error = read(&mut store, &d, "run", false).unwrap_err();
+        assert_eq!(diagnostic(&error), (5, "WRONG_STORE"));
+        store.0.execute(
+            "UPDATE authority SET revision=?1,epoch=-1,mode='IDLE',session=NULL",
+            [&d.id.revision_id],
+        )?;
+        let request = d.request("run", "check", json!({"path":"/input"}))?;
+        for error in [
+            read(&mut store, &d, "run", false).unwrap_err(),
+            read(&mut store, &d, "run", true).unwrap_err(),
+            admit(&mut store, &d, "run", request).unwrap_err(),
+            drain(&mut store, 2).unwrap_err(),
+        ] {
+            assert_eq!(diagnostic(&error), (6, "INTEGRITY"));
+        }
         Ok(())
     }
 
@@ -1185,7 +1388,9 @@ mod tests {
             "UPDATE events SET observed_ms=?1,event=?2,chain=?3 WHERE seq=4",
             params![at - 1, event.to_string(), chain],
         )?;
-        store.0.execute("UPDATE projections SET chain=?1", [chain])?;
+        store
+            .0
+            .execute("UPDATE projections SET chain=?1", [chain])?;
         for error in [
             read(&mut store, &d, "run", true).unwrap_err(),
             admit(&mut store, &d, "run", h.run.request).unwrap_err(),
@@ -1238,7 +1443,7 @@ mod tests {
             let read = store.0.transaction()?;
             confirm(&read, &d.id, &active, Some(&h))?;
             if outstanding {
-                require_current(&read, &h.run, &d.id.revision_id)?;
+                require_fence(&read, &h.run, &d.id)?;
                 assert_eq!(checked(&read, &d, "run")?.run.start_frame()?, start);
             }
             drop(read);
@@ -1253,6 +1458,33 @@ mod tests {
             let idle = Authority::read(&read, &d.id)?;
             assert!(idle.row.is_idle() && active.released(&read, &idle)?);
             assert!(confirm(&read, &d.id, &active, Some(&h)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retained_error_details_keep_all_their_authored_levels() -> Result<()> {
+        for kind in ["failed", "protocol-failed"] {
+            let root = tempfile::tempdir()?;
+            let (d, mut store, active) = active_store(root.path())?;
+            let (h, start) = start_attempt(&mut store, &d, active.row.epoch)?;
+            let reply = |levels: usize| {
+                let details = (1..levels).fold(json!({}), |inner, _| json!({"next":inner}));
+                json!({"protocol":"wharfie.activity","protocolVersion":1,"sequence":1,
+                    "attemptId":start["attemptId"],"type":kind,
+                    "error":{"code":"probe","name":"Probe","message":"failed","details":details}})
+            };
+            let mut over = checked(&store.0, &d, "run")?;
+            let error = settle_attempt(&mut store, &mut over, &start, &reply(65), 3).unwrap_err();
+            let reason = error.root_cause().to_string();
+            assert_eq!(reason, "payload exceeds 64 levels of nesting");
+            let mut exact = checked(&store.0, &d, "run")?;
+            assert_eq!(exact.chain, h.chain);
+            settle_attempt(&mut store, &mut exact, &start, &reply(64), 3)?;
+            assert_eq!(checked(&store.0, &d, "run")?.chain, exact.chain);
+            let output = read(&mut store, &d, "run", true)?;
+            assert_eq!(output["terminal"]["type"], kind);
+            assert_eq!(output["terminal"]["error"], reply(64)["error"]);
         }
         Ok(())
     }
