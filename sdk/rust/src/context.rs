@@ -599,8 +599,7 @@ impl Context {
             Some(Value::Null) => Some(json!({})),
             fields => fields.filter(|fields| {
                 fields.is_object()
-                    && (!self.portable
-                        || json::within_depth(fields, protocol::MAX_PORTABLE_DEPTH))
+                    && (!self.portable || json::within_depth(fields, protocol::MAX_PORTABLE_DEPTH))
             }),
         };
         let bytes = fields

@@ -247,8 +247,8 @@ fn start_helper() -> io::Result<Child> {
 fn write(value: String, ctx: &Context) -> Result<&'static str, Error> {
     ctx.log(LogLevel::Info, "before", ())?;
     hold("hold-before");
-    let attempt = &ctx.invocation().attempt_id;
-    mark("destination", &json!({"attemptId": attempt, "value": value}))?;
+    let row = json!({"attemptId": ctx.invocation().attempt_id, "value": value});
+    mark("destination", &row)?;
     let helper = held("hold-after").then(start_helper).transpose()?;
     ctx.log(LogLevel::Info, "after", ())?;
     hold("hold-after");

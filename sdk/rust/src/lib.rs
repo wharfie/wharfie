@@ -60,7 +60,7 @@ use std::panic;
 use std::process::{ExitCode, Termination};
 
 use serde::{Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 pub use context::{
     ActivityError, Context, Effects, Interruption, Invocation, LogLevel, PutIfAbsentResult,
@@ -341,7 +341,7 @@ fn map(mapper: Option<Mapper>, args: Vec<OsString>, portable: bool) -> Result<Ex
     };
     let sent = if portable {
         let bytes = json::within_depth(&input, protocol::MAX_PORTABLE_DEPTH)
-            .then(|| json!({"processVersion": 1, "input": input}))
+            .then(|| serde_json::json!({"processVersion": 1, "input": input}))
             .and_then(|reply| json::encode(&reply))
             .ok_or("workflow input exceeds 1 MiB or 64 levels")?;
         wire::send(&output, &bytes)

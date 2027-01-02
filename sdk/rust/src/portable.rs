@@ -41,6 +41,7 @@ use crate::protocol::{MAX_PORTABLE_DEPTH, logical_id};
 
 /// The most activities, workflows, or steps in one workflow.
 const MAX_ITEMS: usize = 64;
+const INEXACT: &str = "the contract is not exact JSON of at most 1 MiB";
 
 /// The part of a contract that an author chooses. Every ID is 1–63 lowercase
 /// letters and digits in words separated by single hyphens, starting with a
@@ -171,7 +172,7 @@ impl Workflow {
                 match input {
                     Input::WorkflowInput {} => {}
                     Input::StepOutput { step } => {
-                        ensure(earlier.contains(&step), "an input is not from an earlier step")?;
+                        ensure(earlier.contains(&step), "an input needs an earlier step")?;
                     }
                     Input::Literal { value } => {
                         let shallow = within_depth(value, MAX_PORTABLE_DEPTH);
@@ -224,7 +225,7 @@ impl Application {
                 .map_err(|error| Error::custom(format!("workflow {id}: {error}")))?;
         }
         let Some(Value::Object(mut contract)) = json::to_value(self) else {
-            return Err(Error::custom("the contract is not exact JSON of at most 1 MiB"));
+            return Err(Error::custom(INEXACT));
         };
         contract.extend(fixed.clone());
         Ok(contract.into())
@@ -233,13 +234,12 @@ impl Application {
     /// Read a whole contract that was written as JSON. Its other fields must
     /// be exactly `fixed`. Nothing is ignored, converted or filled in.
     pub fn from_contract(contract: &[u8], fixed: &Map<String, Value>) -> Result<Self, Error> {
-        let written = json::decode_exact(contract)
-            .ok_or_else(|| Error::custom("the contract is not exact JSON of at most 1 MiB"))?;
+        let written = json::decode_exact(contract).ok_or_else(|| Error::custom(INEXACT))?;
         let app = Self::deserialize(&written)?;
         // Serde skips an unknown field, and takes an array for a struct or null
         // for an absent option. Writing the contract again shows all three.
         let kept = app.contract(fixed)? == written;
-        ensure(kept, "the contract has a field or value that its profile lacks")?;
+        ensure(kept, "a field or value is not in this profile")?;
         Ok(app)
     }
 
