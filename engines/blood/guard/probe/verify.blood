@@ -1,0 +1,26 @@
+namespace probe
+
+// Private test consumer only: independently expected body, exit fact mask,
+// then original length-prefixed records through EOF.
+priv fn replay() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let data = std.sys.Stdio.read_all_bytes(guard.MAX_TRANSCRIPT + codec.MAX_BYTES + 6) ?? return 2
+    if data.len() < 6 { return 2 }
+    let end = 4 + std.bytes.load_u32_be(data, 0).to_u64()
+    if end >= data.len() || end > codec.MAX_BYTES + 4 { return 2 }
+    let v = codec.decode(data.view_of()[4..end]) ?? return 2
+    let mask = data.byte(end)
+    let facts = guard.Exit {
+        leader_status: if mask == 1 { 256 } else { 0 },
+        stdout_ended: mask != 2, reporter_stopped: mask != 3, group_exited: mask != 4
+    }
+    try {
+        let proof = guard.verify(v, data.view_of()[end+1..data.len()], facts)?
+        let terminal = codec.canonical(proof.terminal) ?? return 2
+        std.sys.Stdio.write_out("${proof.start_digest} ${proof.frames_digest} ${proof.terminal_digest}\n")?
+        std.sys.Stdio.write_out(terminal)?
+        0u8
+    } catch {
+        stage.Error { code } => if code == "foreign-attempt" { 3u8 } else { 2u8 }
+        _ => ?
+    }
+}

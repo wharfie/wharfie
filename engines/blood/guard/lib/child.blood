@@ -1,0 +1,216 @@
+namespace guard
+
+// Reserved solely across the worker -> guard exec. On the second exec all
+// disappear; the sole executable reference closes atomically at execveat.
+priv const SPOOL: i32 = 3
+priv const DIR: i32 = 4
+priv const CONFIG: i32 = 5
+priv const IMAGE: i32 = 6
+priv const START: i32 = 7
+priv const CONTROL: i32 = 8
+priv const PROOF: i32 = 9
+priv const FRAMES: i32 = 10
+priv const SCRATCH: i32 = 11
+
+// The guard and its child share the position of IMAGE, zero before fork.
+// The child moves it just before exec, and back if exec returns. The new
+// image has its own open file description and no descriptor for this one.
+priv const ENTERED: i64 = 1
+
+priv fn token_bytes(end: i64) -> Option<Token> needs { Os } fails { stage.Error } {
+    let data: Vec<u8> = Vec.filled(TOKEN_SIZE, 0)
+    loop {
+        // Even the first turn past the preparation cutoff must inspect the
+        // queue. Only a zero read proves that the owner closed without a grant.
+        let preparing = before(end)
+        let n = Os.read(CONTROL, mut data)
+        let upper = Os.now()
+        if n == 0 { return .None }
+        if n == TOKEN_SIZE.to_i64() {
+            let token = decode_token(data, upper)?
+            if token.since <= 0 || token.since >= end || upper < token.since ||
+                upper - token.since >= SIGNAL_WINDOW { fail io() }
+            if upper >= end {
+                // Receipt alone is too late. Only the trusted sender can
+                // advance the offset after readiness, and only after success.
+                let sent_by = Os.seek(CONFIG, 0, 1)
+                if sent_by < token.since || sent_by >= end { fail io() }
+            }
+            return .Some(move token)
+        }
+        if !preparing || (n != -11 && n != -4) { fail io() }
+        pause()
+    }
+}
+
+priv struct Launch {
+    name: str
+    path: str
+    setting: str
+    until: i64
+}
+
+// A shutdown can signal every process at once. The guard still has to stop
+// the handler and keep its evidence, also when the owner is already gone.
+priv fn outlast() -> bool needs { Os } {
+    let signals: Vec<i32> = [1, 2, 3, 10, 12, 15] // HUP, INT, QUIT, USR1, USR2, TERM
+    for i in 0..signals.len() {
+        if Os.disposition(signals[i], 1) != 0 { return false }
+    }
+    true
+}
+
+// Every signal but KILL and STOP. An ignored signal survives exec, whether
+// this guard ignored it or whoever started the worker did.
+priv fn defaults() -> bool needs { Os } {
+    let sig: i32 = 64
+    while sig > 0 {
+        if sig != 9 && sig != 19 && Os.disposition(sig, 0) != 0 { return false }
+        sig -= 1
+    }
+    true
+}
+
+priv fn configure() -> Launch needs { Os, stage.Files } fails { stage.Error } {
+    let _ = Os.umask(63)
+    if Os.disposition(17, 0) != 0 || Os.disposition(13, 1) != 0 ||
+        !outlast() || Os.subreaper(1) != 0 || !private_dir(DIR) || !private_dir(SPOOL) ||
+        Os.fcntl(CONFIG, GET_SEALS, 0) != SEALED || Os.fcntl(IMAGE, GET_SEALS, 0) != SEALED ||
+        Os.fcntl(START, GET_SEALS, 0) != 0 { fail io() }
+    let v = codec.decode(read_file(CONFIG, 65536)?) ?? fail io()
+    // fork/dup2 share one open file description across exec. Reserve zero
+    // for "no sender bound", before acknowledging the preparation.
+    if Os.seek(CONFIG, 0, 0) != 0 { fail io() }
+    let name = text(v, "name")?
+    if name.len() != 32 || name.contains("/") || name.contains("\u{0}") { fail io() }
+    let until = std.num.parse_u64(text(v, "until")?) ?? fail io()
+    if codec.sha256_hex(read_file(IMAGE, 268435456)?) != text(v, "digest")? { fail invalid() }
+    let path = text(v, "path")?
+    let setting = text(v, "setting")?
+    Launch { name: move name, path: "$path\u{0}", setting: "WHARFIE_SETTING_WITNESS=$setting\u{0}", until: until.to_i64() }
+}
+
+priv fn activity(options: Launch, input: i32, output: i32, end: i64) needs { Os, stage.Files } {
+    if Os.setpgid(0, 0) != 0 || Os.fchdir(SCRATCH) != 0 ||
+        Os.dup2(input, 0) != 0 || Os.dup2(output, 1) != 1 ||
+        !fresh(DIR, SCRATCH, end) ||
+        Os.close_range(3, 5, 0) != 0 || Os.close_range(7, std.u32.MAX, 0) != 0 ||
+        Os.fcntl(IMAGE, 2, 1) != 0 || !defaults() || Os.unblock() != 0 || !before(end) ||
+        Os.seek(IMAGE, ENTERED, 0) != ENTERED { return }
+    let _ = Os.image(IMAGE, options.path, "WHARFIE_NATIVE_MODE=activity\u{0}", options.setting, 4096)
+    let _ = Os.seek(IMAGE, 0, 0)
+}
+
+priv fn record(p: Pump, r: Reaps, token: Token, start: [u8], end: i64, cleaned: bool) -> u8 needs { Os } {
+    let group = r.timely && confirms(token)
+    let eof = r.timely && p.eof_at > 0 && p.eof_at < end
+    let gone = p.group_at > 0
+    let ended = p.eof_at > 0
+    let eligible = group && cleaned && eof && r.status == 0 && r.adopted == 0 &&
+        p.sent == start.len() && p.rejected == 0 && !p.forced && !p.truncated &&
+        p.exit_at > 0 && p.exit_at < token.since + EXERCISE &&
+        p.wire.terminal && p.offset == p.data.len()
+    let hash = std.crypto.Sha256.new()
+    hash.update(start[..p.sent])
+    hash.update(p.data)
+    let digest = std.enc.hex_str(hash.finish())
+    // This one inode is the original evidence source, even after owner
+    // death. Attach the receipt to it without appending to the wire bytes.
+    let facts = "{\"pid\":${r.pid},\"status\":${r.status},\"sent\":${p.sent},\"received\":${p.received}"
+    // Exact monotonic nanoseconds can exceed the portable safe integer range.
+    facts.push(",\"released\":\"${token.since}\",\"exit\":\"${p.exit_at}\",\"eof\":\"${p.eof_at}\",\"rejected\":\"${p.rejected}\"")
+    facts.push(",\"grantUpper\":\"${token.upper}\",\"detected\":\"${p.detected}\"")
+    facts.push(",\"terminalFrom\":\"${p.terminal_from}\",\"terminalSeen\":\"${p.terminal_seen}\"")
+    facts.push(",\"direct\":\"${p.direct_at}\",\"directResult\":${p.direct_rc}")
+    facts.push(",\"term\":\"${p.term_at}\",\"termResult\":${p.term_rc},\"kill\":\"${p.kill_at}\",\"killResult\":${p.kill_rc}")
+    facts.push(",\"groupAt\":\"${p.group_at}\",\"shutdownBy\":\"$end\"")
+    facts.push(",\"groupExited\":$gone,\"stdoutEnded\":$ended")
+    facts.push(",\"adopted\":${r.adopted},\"killed\":${r.killed},\"signalled\":${r.signalled},\"sweep\":${r.extra}")
+    facts.push(",\"empty\":${r.complete},\"group\":$group,\"ended\":$eof,\"forced\":${p.forced},\"cleaned\":$cleaned")
+    facts.push(",\"truncated\":${p.truncated},\"eligible\":$eligible,\"sha256\":\"$digest\"}")
+    let finish_by = Os.now() + STALL
+    if !write_file(FRAMES, start[..p.sent], finish_by) || !write_file(FRAMES, p.data, finish_by) ||
+        Os.attach(FRAMES, c"user.wharfie.guard", facts, 1) != 0 ||
+        Os.fsync(FRAMES) != 0 || Os.fsync(DIR) != 0 || Os.close(FRAMES) != 0 { return 115 }
+    // EPIPE on a dead owner leaves the original private evidence intact.
+    let _ = Os.write(PROOF, codec.sha256_hex(facts))
+    0
+}
+
+priv fn supervise(options: Launch, input: i32, writer: i32, reader: i32,
+    output: i32, token: Token) -> u8 needs { Os, stage.Files } {
+    if Os.fcntl(START, GET_SEALS, 0) != SEALED { return 111 }
+    let frame = read_file(START, codec.MAX_BYTES + 4) ?? return 111
+    close(START)
+    if (length(frame, 0) ?? return 111) + 4 != frame.len() { return 111 }
+    let start = codec.decode(frame[4..frame.len()]) ?? return 111
+    let attempt = text(start, "attemptId") ?? return 111
+    let end = token.upper + EXERCISE
+    let p = Pump {
+        wire: Sequence { attempt: move attempt }, data: std.bytes.Bytes.new(),
+        write_end: token.since + STALL
+    }
+    if !linked(SPOOL, options.name, DIR, FRAMES) || !fresh(DIR, SCRATCH, p.write_end) ||
+        Os.seek(IMAGE, 0, 0) != 0 { return 112 }
+    let pid = Os.fork()
+    if pid == 0 {
+        activity(options, input, output, end)
+        Os.exit(121)
+    }
+    if pid < 0 { return 113 }
+    close(input)
+    close(output)
+    if Os.setpgid(pid, pid) != 0 && Os.getpgid(pid) != pid {
+        reject(mut p, Os.now())
+        p.forced = true
+        p.direct_at = Os.now()
+        p.direct_rc = Os.signal(pid, 9)
+    }
+    let stop = monitor(pid, reader, writer, frame, token, mut p)
+    let r = finish(pid, reader, stop, end, mut p)
+    close(reader)
+    // A pre-exec refusal can mean the child found unexpected contents.
+    // Preserve those contents even if the path and mode still match. The
+    // status cannot tell: an application can also exit 121.
+    let left: u64 = if Os.seek(IMAGE, 0, 1) == ENTERED { ENTRIES } else { 0 }
+    close(IMAGE)
+    let cleaned = r.timely && linked(SPOOL, options.name, DIR, FRAMES) &&
+        remove_scratch(DIR, SCRATCH, left, stop) && before(stop)
+    record(p, r, token, frame, stop, cleaned)
+}
+
+priv fn guard_main(options: Launch) -> u8 needs { Os, stage.Files } {
+    let input: i32 = -1
+    let writer: i32 = -1
+    let reader: i32 = -1
+    let output: i32 = -1
+    // Only the guard ends are nonblocking; the handler receives ordinary
+    // blocking pipes. All resources and the subreaper precede readiness.
+    if Os.pipe(mut input, mut writer, 0x80000) != 0 || Os.pipe(mut reader, mut output, 0x80000) != 0 ||
+        Os.fcntl(writer, 4, 2048) != 0 || Os.fcntl(reader, 4, 2048) != 0 { return 108 }
+    if !linked(SPOOL, options.name, DIR, FRAMES) || !fresh(DIR, SCRATCH, options.until) ||
+        Os.write(PROOF, "R") != 1 { return 109 }
+    let result = token_bytes(options.until) ?? return 110
+    if result is .Some(token) {
+        close(CONFIG)
+        return supervise(options, input, writer, reader, output, token)
+    }
+    // On deliberate pre-grant EOF the owner removes only after joining us.
+    // Unmarked EOF includes owner death after CLAIMED or STARTED.
+    let offset = Os.seek(CONFIG, 0, 1)
+    if offset == OWNER_ABORT { return 0 }
+    if offset != 0 || !linked(SPOOL, options.name, DIR, FRAMES) ||
+        !remove_scratch(DIR, SCRATCH, 0, Os.now() + CLEANUP) ||
+        !remove_files(SPOOL, options.name, DIR, FRAMES) { return 110 }
+    0
+}
+
+/// Invoke first in the same trusted executable. The private role is carried
+/// across exec in argv[0], never an operator verb, test flag or setting.
+pub fn bootstrap() needs { Os, stage.Files } {
+    let arg = Os.argv0() ?? return
+    if (arg.to_str() ?? "") != "wharfie:activity-guard" { return }
+    let options = try configure()
+    if options is .Ok(config) { Os.exit(guard_main(config).to_i32()) }
+    Os.exit(107)
+}
