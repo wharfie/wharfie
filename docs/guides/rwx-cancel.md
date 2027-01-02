@@ -1,5 +1,11 @@
 # Cancel one superseded RWX push
 
+**Replaced. Leave this workflow off.** A [concurrency pool](../../.rwx/push.yaml)
+in RWX now cancels the older run on `dual/` branches. It goes by branch name
+and needs no credential, but makes none of the identity checks below. This
+guard accepts only runs whose sole init value is `commit-sha`, so it skips
+every run started with the pool.
+
 **Off by default.** The [January sample](ci-overlap.md#measure-superseded-rwx-runs)
 met the experiment gate: 14 of 20 pairs overlapped (70% vs 20%),
 with a median of 612.5 seconds remaining (vs 180). The bill depends on
