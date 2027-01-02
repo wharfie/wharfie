@@ -13,7 +13,9 @@ in `.nvmrc`/`package.json#devEngines` and npm pin in
    succeed. A failure, skip or cancellation blocks the aggregate.
 2. RWX independently clones the proposed commit, retains the Git index for
    layout lint, runs `npm ci`, and runs lint, the ordinary test suite, and
-   all four TypeScript programs.
+   all four TypeScript programs. A new push to a `dual/` branch cancels that
+   branch's older run. A cancelled check is not a pass. If the current
+   commit shows one, for example because another branch shares it, rerun it.
 3. `test:ci` means lint, all four TypeScript programs, coverage thresholds,
    package-content and provider-boundary verification, and a production-only
    dependency audit. It is not shorthand for the host-native or generated-SEA proofs.

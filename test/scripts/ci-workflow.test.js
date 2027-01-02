@@ -80,6 +80,24 @@ describe('CI build contract', () => {
     expect(checkout).toMatch(/^ {6}preserve-git-dir: true$/mu);
   });
 
+  it('only cancels older RWX runs on dual/ branches', () => {
+    const push = readFileSync(
+      new URL('../../.rwx/push.yaml', import.meta.url),
+      'utf8',
+    );
+    const pools = push.split('\nconcurrency-pools:\n')[1]?.split('\n\n')[0];
+    expect(pools?.split('\n').map((line) => line.trim())).toEqual([
+      '- id: wharfie/wharfie:push-${{ init.branch }}',
+      "if: ${{ init.branch =~ '^dual/' }}",
+      'capacity: 1',
+      'on-overflow: cancel-running',
+    ]);
+    expect(push.match(/^ +branch: .+$/gmu)).toEqual([
+      '        branch: ${{ event.git.branch }}',
+      '      branch: cli',
+    ]);
+  });
+
   it('runs every non-Jest test:ci check once and retains the full local and release path', () => {
     expect(scripts.lint.split(' && ')).toEqual([
       'npm run lint:js',
