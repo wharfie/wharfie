@@ -18,6 +18,14 @@ priv fn run(trial: str) -> u8 needs { guard.Os, stage.Files, std.sys.Stdio, std.
     let h = guard.prepare(app, spool, settings) ?? return 7
     defer { let _ = guard.cleanup(mut h) }
     hit(trial, "prepared")?
+    // A draining worker outlives these signals. Ignore them only after the
+    // guard is ready, so that it cannot inherit the same protection.
+    if trial == "signalled" {
+        let signals: Vec<i32> = [1, 2, 3, 10, 12, 15]
+        for i in 0..signals.len() {
+            if guard.Os.disposition(signals[i], 1) != 0 { return 7 }
+        }
+    }
     // Exercise an unexpected extra wait in the owner's adoption sweep.
     // After release the observer confirms this child has exited before
     // freeing the app. On abort the sweep can also signal it first.

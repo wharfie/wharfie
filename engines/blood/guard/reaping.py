@@ -26,9 +26,9 @@ def child(pid, parent, *, zombie=False):
     require((state["State"].split()[0] == "Z") == zombie, "child-liveness")
 
 
-def blocked(cmd):
+def blocked(cmd, status=10):
     code, out, err = cmd.finish()
-    require(code == 10 and not err and out.startswith(b"ready\n"), f"blocked-report: exit={code}")
+    require(code == status and not err and out.startswith(b"ready\n"), f"blocked-report: exit={code}")
     fields = out[6:].lstrip(b"!").decode("ascii").split()
     require(len(fields) == 9 and set(fields[4:]) <= {"true", "false"}, "report-fields")
     return [*map(int, fields[:4]), *(s == "true" for s in fields[4:])]

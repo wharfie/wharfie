@@ -1,19 +1,21 @@
 """Release, scratch, shutdown and evidence at Linux process boundaries."""
+from contextlib import contextmanager
 import ctypes
 import os
 from pathlib import Path
 import signal
 import stat
+import subprocess
 import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from cuts import barrier, finished, hold, killed, parked
+from cuts import SHUTDOWN, barrier, broadcast, finished, hold, killed, parked
 from limits import OneWrite
-from live import (EntryAudit, HANDLED, NoRequests, Release, canonical, compose, config, decoded,
-                  evidence, frame, guard_image, journal, launch, make_start, ordinary, require,
-                  sample, signal_state, signals_withheld, trial, wire_bytes)
-from processes import Command, SETTING, guard_signals, until
+from live import (CATCHABLE, EntryAudit, FAULTS, NoRequests, Release, WITHHELD, canonical, compose,
+                  config, decoded, evidence, frame, guard_image, journal, launch, make_start, ordinary,
+                  require, sample, signal_state, signals_withheld, trial, wire_bytes)
+from processes import Command, SETTING, guard_signals, lookup, until
 from reaping import blocked, child, wait_past
 
 
@@ -101,6 +103,10 @@ def cutoff(options, queued):
               f"consumed {(int(facts['grantUpper'])-end)/1e6:.1f} ms after: one verified entry", flush=True)
 
 
+# Scratch fills after the fork, and then the child never enters its image.
+PRE_EXEC = {"refill": "the child check", "exec": "a failed exec", "kill": "SIGKILL"}
+
+
 def refused(t, start, delay, signals):
     # These supplemental failures must never reach exec. The worker judge
     # requires an app for every grant. Trace the negative command directly,
@@ -123,14 +129,14 @@ def refused(t, start, delay, signals):
                 require(release.entered < end and release.guard in obs.parked, "late-entry")
                 time.sleep(max(0, (end-time.monotonic_ns())/1e9)+.025)
                 release.resumed = time.monotonic_ns()
-        if number == 81 and delay == "refill" and release.guard and obs.parents.get(pid) == release.guard:
+        if number == 81 and delay in ("refill", "kill") and release.guard and obs.parents.get(pid) == release.guard:
             require(args[0] == 11, "child-scratch-fd")
             return False  # fchdir(SCRATCH), after fork and before the child's fresh()
         if number == 322 and delay == "exec" and obs.parents.get(pid) == release.guard:
             return False  # execveat, after fresh() and the last check
         if pid != release.guard:
             return
-        if delay in ("refill", "exec") and number == 1 and args[0] not in (9, 10):
+        if delay in PRE_EXEC and number == 1 and args[0] not in (9, 10):
             require(args[2] == len(host) and sample(pid, args[1], len(host)) == host
                     and os.readlink(f"/proc/{pid}/fd/{args[0]}").startswith("pipe:"), "pre-exec-write")
             return lambda rc: writes.append(rc)
@@ -204,7 +210,7 @@ def before_exec(options, action):
             if action == "late":
                 obs.wait(lambda: cmd.release.accepted, until(), "late-grant")
                 obs.unpark(guard)
-            if action in ("refill", "exec"):
+            if action in PRE_EXEC:
                 host = frame(canonical(start))
                 obs.wait(lambda: cmd.writes and any(obs.parents.get(p) == guard for p in obs.parked),
                          until(), "child-scratch-stop")
@@ -214,21 +220,25 @@ def before_exec(options, action):
                         and not any(path.iterdir()),
                         "postfork-scratch")
                 original = disturb(path, "dirty")
-                obs.unpark(leader)
+                if action == "kill":
+                    os.kill(leader, signal.SIGKILL)
+                else:
+                    obs.unpark(leader)
             code, out, err = cmd.finish()
             read_at, = cmd.reads
             require(cmd.release.accepted and code == 10 and out.startswith(b"ready\n+")
                     and not err and obs.execs == [cmd.proc.pid, guard] and not obs.apps and not obs.adopted
                     and not any(p.stat().st_size for p in t.witness.iterdir()), "no-initializer")
-            if action in ("refill", "exec"):
+            if action in PRE_EXEC:
                 facts = evidence(f.fileno(), host, len(host))
-                require(obs.exits[guard] == 0 and obs.exits[leader] == 121 and not Path(f"/proc/{leader}").exists()
-                        and facts["pid"] == leader and facts["status"] == 121 << 8 and facts["empty"]
+                code, status = (-9, 9) if action == "kill" else (121, 121 << 8)
+                require(obs.exits[guard] == 0 and obs.exits[leader] == code and not Path(f"/proc/{leader}").exists()
+                        and facts["pid"] == leader and facts["status"] == status and facts["empty"]
                         and facts["groupExited"] and facts["stdoutEnded"] and not facts["eligible"]
                         and not facts["cleaned"] and os.path.samefile(f.fileno(), source)
                         and original == disturb(path, None), "child-refusal-retention")
-                print(f"scratch filled before {'a failed exec' if action == 'exec' else 'the child check'}: "
-                      "child exit 121, no exec, foreign file and frames intact", flush=True)
+                print(f"scratch filled before {PRE_EXEC[action]}: child exit {code}, no exec, "
+                      "foreign file and frames intact", flush=True)
             elif action.startswith("setup"):
                 leader, = [p for p, parent in obs.parents.items() if parent == guard]
                 direct, group = signals
@@ -436,10 +446,10 @@ def restrictive_setup(options, failure):
             # With SIGCHLD ignored the kernel discards the guard's status.
             # launch() checks the handler's own signal state at its exec.
             (held, ignored), = inherited
-            require(held >= HANDLED == ignored, "inherited-signals")
+            require(held >= WITHHELD and ignored >= CATCHABLE-FAULTS, "inherited-signals")
             for pid in (cmd.proc.pid, cmd.release.guard):
                 held, ignored = signal_state(pid)
-                require(held >= HANDLED and ignored == HANDLED-{signal.SIGCHLD}, "prepared-signals")
+                require(held >= WITHHELD and CATCHABLE-FAULTS-ignored == {signal.SIGCHLD}, "prepared-signals")
             obs.unpark(cmd.proc.pid)
             code, out, err = cmd.finish()
             require(code == 0 and out.startswith(b"ready\n+0 ") and not err, "restrictive-completion")
@@ -558,76 +568,182 @@ def scratch_reply(start):
                                 result=None, attemptId=start["attemptId"], sequence=1)))
 
 
+def sender_facts(t, files, cmd, start, *, status=0, retained=None):
+    """The receipt of a scratch sender that replied and then exited."""
+    obs = t.observer
+    host, reply = frame(canonical(start)), scratch_reply(start)
+    app, = obs.apps
+    obs.stopped(app, status)
+    obs.ordinary_output(app, reply)
+    obs.check_no_reply(app, host)
+    facts = evidence(files.match(app, host+reply, retained=retained), host+reply, len(host))
+    cmd.release.confirm(app, facts)
+    require(facts["status"] == status << 8 and facts["group"] and facts["ended"], "sender-exit")
+    return facts
+
+
 def reserved_exit(options):
     # The handler leaves a file and exits 121, the status of a child that
     # refused before exec. Only that refusal may preserve the contents.
     with trial(options, "exit-121") as (t, files):
-        obs = t.observer
         start = make_start(t.ids, t.path)
-        host, reply = frame(canonical(start)), scratch_reply(start)
         cmd = launch(t, start, audit=files)
         finished(cmd, 10)
-        app, = obs.apps
-        obs.stopped(app, 121)
-        obs.ordinary_output(app, reply)
-        obs.check_no_reply(app, host)
-        facts = evidence(files.match(app, host+reply), host+reply, len(host))
-        cmd.release.confirm(app, facts)
-        require(facts["status"] == 121 << 8 and facts["group"] and facts["ended"] and facts["cleaned"]
-                and not facts["eligible"] and not list(t.root.iterdir()), "executed-121")
+        facts = sender_facts(t, files, cmd, start, status=121)
+        require(facts["cleaned"] and not facts["eligible"] and not list(t.root.iterdir()), "executed-121")
         print("handler exit 121 after writing scratch: refused, contents and frames removed", flush=True)
 
 
-def residue(options, swap=False):
+def residue(options, swap=None):
     # Names that are not text, directories their owner cannot list or
-    # change, and links out of the tree. On swap a link takes the place of
-    # the first directory just before the guard pins it.
+    # change, and links out of the tree. A link can also take the place of a
+    # directory: just before the removing pass pins it, or after the pin and
+    # before the chmod.
     with trial(options, "residue") as (t, files):
         obs = t.observer
         start = make_start(t.ids, t.path)
-        host, reply = frame(canonical(start)), scratch_reply(start)
         outside = t.witness / "outside"
         outside.mkdir(0o700)
         (outside / "kept").write_bytes(b"outside")
         outside.chmod(0o500)
         original = outside.stat()
-        swapped = []
-        pin = os.O_PATH | os.O_DIRECTORY
+        removing, swapped = [], []
 
         def replace(pid, number, args):
-            if swapped or not obs.apps or pid != obs.apps[0].parent or args[2] & pin != pin:
+            if swapped or not obs.apps or pid != obs.apps[0].parent:
                 return
-            name = os.fsdecode(sample(pid, args[1], 256).split(b"\0")[0])
-            path = Path(os.readlink(f"/proc/{pid}/fd/{args[0]}")) / name
+            if number == 263:  # unlinkat, so the whole tree has been checked
+                removing.append(pid)
+                return
+            if number == 437 and not removing:
+                return
+            path = Path(lookup(pid, number, args))
             require(path.is_relative_to(t.root.resolve()) and stat.S_ISDIR(path.lstat().st_mode), "swap-site")
             path.rename(path.with_name("moved"))
             path.symlink_to(outside)
             swapped.append(path.name)
 
-        cmd = launch(t, start, audit=compose(files, EntryAudit((257,), replace) if swap else None))
-        finished(cmd, 9 if swap else 0)
+        sites = {"pin": (263, 437), "chmod": (90,)}
+        cmd = launch(t, start, audit=compose(files, EntryAudit(sites[swap], replace) if swap else None))
+        cmd.finish()
+        # Look outside first. A changed directory matters more than the exit.
         now = outside.stat()
         require((now.st_ino, now.st_mode, now.st_nlink) == (original.st_ino, original.st_mode, original.st_nlink),
                 "outside-mode")
         outside.chmod(0o700)
         require([p.name for p in outside.iterdir()] == ["kept"]
                 and (outside / "kept").read_bytes() == b"outside", "outside-contents")
-        app, = obs.apps
-        obs.stopped(app, 0)
-        obs.ordinary_output(app, reply)
-        obs.check_no_reply(app, host)
-        raw = host+reply
-        facts = evidence(files.match(app, raw, retained="residue-source" if swap else None), raw, len(host))
-        cmd.release.confirm(app, facts)
-        require(facts["status"] == 0 and facts["group"] and facts["ended"]
-                and facts["cleaned"] == facts["eligible"] == (not swap), "residue-facts")
-        if swap:
+        kept = swap == "pin"
+        finished(cmd, 9 if kept else 0)
+        facts = sender_facts(t, files, cmd, start, retained="residue-source" if kept else None)
+        require(facts["cleaned"] == facts["eligible"] == (not kept)
+                and len(swapped) == bool(swap), "residue-facts")
+        if kept:
             name, = swapped
-            require((app.scratch / name).is_symlink() and (app.scratch / "moved").is_dir(), "residue-entries")
+            scratch = obs.apps[0].scratch
+            require((scratch / name).is_symlink() and (scratch / "moved").is_dir(), "residue-entries")
         else:
             require(not list(t.root.iterdir()), "residue-cleanup")
-        print(f"handler residue: raw names, modes 0500 and 0000, links; swapped={swap}, "
+        print(f"handler residue: raw names, modes 0500 and 0000, links; swapped at {swap}, "
               f"cleaned={facts['cleaned']}, outside directory unchanged", flush=True)
+
+
+def bounded(options, kind, count):
+    # Both limits hold for the whole tree. One entry or one level too many,
+    # and nothing may go.
+    allowed = count <= {"entries": 4096, "levels": 31}[kind]
+    if kind == "entries":
+        expected = {"nested", *(str(i) if i % 2 else f"nested/{i}" for i in range(1, count))}
+    else:
+        chain = ["/".join("d"*i) for i in range(1, count+1)]
+        expected = {"f", *chain, *(f"{name}/f" for name in chain[:-1])}
+    with trial(options, f"{kind}-{count}") as (t, files):
+        start = make_start(t.ids, t.path)
+        cmd = launch(t, start, audit=files)
+        finished(cmd, 0 if allowed else 9)
+        app, = t.observer.apps
+        scratch = app.scratch
+        if allowed:
+            require(not list(t.root.iterdir()), "bounded-cleanup")
+        else:
+            require({str(p.relative_to(scratch)) for p in scratch.rglob("*")} == expected, "bounded-contents")
+        facts = sender_facts(t, files, cmd, start, retained=None if allowed else "bounded-source")
+        require(facts["cleaned"] == facts["eligible"] == allowed, "bounded-facts")
+        # Under the observer, which stops the guard twice for every entry.
+        spent = t.observer.exit_times[app.parent]-int(facts["exit"])/1e9
+        print(f"scratch {kind} {count}: {len(expected)} entries "
+              f"{'removed' if allowed else 'refused, every one intact'}, guard done {spent:.2f}s after the handler",
+              flush=True)
+
+
+@contextmanager
+def mounted(source, target):
+    """A real bind mount. Without the right to make one this control fails."""
+    def sudo(*command):
+        result = subprocess.run(["sudo", "-n", *command], stdin=subprocess.DEVNULL, capture_output=True)
+        require(result.returncode == 0, f"bind-{command[0]}")
+
+    sudo("mount", "--bind", str(source), str(target))
+    try:
+        yield
+    finally:
+        sudo("umount", "--lazy", str(target))
+
+
+def crossed(options, kind):
+    # Bind part of the same filesystem into a live scratch. st_dev and owner
+    # match, so only the mount itself tells the two trees apart.
+    with trial(options, f"mount-{kind}") as (t, files):
+        obs = t.observer
+        start = make_start(t.ids, t.path)
+        cmd, app = hold(t, start, helper=False, audit=files)
+        outside, target = t.witness / "outside", app.scratch / "mounted"
+        outside.mkdir(0o700)
+        for i in range(8):
+            (outside / str(i)).write_bytes(b"outside")
+            (app.scratch / f"own-{i}").write_bytes(b"own")
+        if kind == "directory":
+            source = outside
+            target.mkdir(0o700)
+        else:
+            source = outside / "0"
+            target.touch(0o600)
+        with mounted(source, target):
+            require(target.samefile(source) and target.stat().st_dev == app.scratch.stat().st_dev, "bind-source")
+            original = disturb(app.scratch, None)
+            (t.witness / "hold-entry").unlink()
+            finished(cmd, 9)
+            require(original == disturb(app.scratch, None)
+                    and sorted(p.name for p in outside.iterdir()) == [str(i) for i in range(8)], "mount-contents")
+        obs.stopped(app, 0)
+        reply = ordinary(t, start)
+        obs.ordinary_output(app, reply)
+        raw = journal(t, start, app, reply)
+        facts = evidence(files.match(app, raw, retained="mount-source"), raw, len(raw)-len(reply))
+        cmd.release.confirm(app, facts)
+        require(facts["status"] == 0 and facts["group"] and facts["ended"]
+                and not facts["cleaned"] and not facts["eligible"], "mount-facts")
+        print(f"bind-mounted {kind} of the same filesystem: refused, scratch and source contents intact", flush=True)
+
+
+def signalled(options):
+    # A drain can signal the worker, the guard and the handler alike. Work
+    # that is finishing normally must still settle.
+    with trial(options, "signalled") as (t, files):
+        obs = t.observer
+        start = make_start(t.ids, t.path)
+        gate = t.witness / "hold-entry"
+        gate.touch()
+        cmd = launch(t, start, audit=files, argv=["signalled"])
+        obs.wait(lambda: obs.apps and signal_state(obs.apps[0].pid)[1] >= set(SHUTDOWN), until(), "signalled-handler")
+        app, = obs.apps
+        broadcast(obs, app.parent, dict.fromkeys((cmd.proc.pid, app.parent, app.pid), SHUTDOWN))
+        gate.unlink()
+        require(blocked(cmd, 0) == [0, 0, 0, 0, True, True, False, False, False], "signalled-owner")
+        facts = sender_facts(t, files, cmd, start)
+        require(facts["cleaned"] and facts["eligible"] and not list(t.root.iterdir()), "signalled-evidence")
+        print("HUP, INT, QUIT, TERM, USR1 and USR2 to worker, guard and handler: "
+              "normal exit, eligible evidence, cleaned", flush=True)
 
 
 def retained(options, stray):
@@ -710,7 +826,8 @@ if __name__ == "__main__":
     for action in ["dirty", "mode", "replace"]:
         before_claim(regular, action)
         before_exec(regular, action)
-    before_exec(regular, "refill")
+    for action in ["refill", "kill"]:
+        before_exec(regular, action)
     before_exec(config(root, "exec"), "exec")
     before_exec(regular, "wide")
     for action in ["setup", "setup-error"]:
@@ -731,7 +848,12 @@ if __name__ == "__main__":
     interrupted(config(root, "interrupt", "request"))
     interruption_held(config(root, "interrupt-hold", "request"))
     reserved_exit(config(root, "probe", "exit-121"))
-    for swap in [False, True]:
+    for swap in [None, "pin", "chmod"]:
         residue(config(root, "probe", "residue"), swap)
+    for kind, count in [("entries", 4096), ("entries", 4097), ("levels", 31), ("levels", 32)]:
+        bounded(config(root, "probe", f"{kind}-{count}"), kind, count)
+    for kind in ["directory", "file"]:
+        crossed(regular, kind)
+    signalled(config(root, "probe", "signalled"))
     retained(config(root, "suffix"), False)
     retained(regular, True)

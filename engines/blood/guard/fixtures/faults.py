@@ -20,8 +20,11 @@ MISSING = {
     "reserve": ("supervise.blood", "now < stop - SWEEP_RESERVE", "now < stop"),
     "adopted": ("reap.blood", "|| r.adopted != 0 { h.removable", "{ h.removable"),
     "mask": ("child.blood", " || Os.unblock() != 0", ""),
-    "sigpipe": ("child.blood", " || Os.disposition(13, 0) != 0", ""),
-    "sigterm": ("child.blood", "Os.disposition(15, 0) != 0 || ", ""),
+    "sigpipe": ("child.blood", "if sig != 9 && sig != 19 &&", "if sig != 9 && sig != 13 && sig != 19 &&"),
+    "sigterm": ("child.blood", "if sig != 9 && sig != 19 &&", "if sig != 9 && sig != 15 && sig != 19 &&"),
+    # Reset only the range that holds every signal the guard itself ignores.
+    "inherited": ("child.blood", "let sig: i32 = 64", "let sig: i32 = 15"),
+    "mortal": ("child.blood", "Os.disposition(signals[i], 1)", "Os.disposition(signals[i], 0)"),
     "sigchld": ("owner.blood", " Os.disposition(17, 0) != 0 ||", ""),
     "status": ("child.blood", "Os.seek(IMAGE, 0, 1) == ENTERED", "r.status != 121 * 256"),
     "return": ("child.blood", "    let _ = Os.seek(IMAGE, 0, 0)\n", ""),
@@ -31,6 +34,20 @@ MISSING = {
               "    size_t size = strlen(item->d_name) + 1;"),
     "modes": ("linux.blood", " || Os.chmod_pin(pin, (info.mode & 4095) | 448) == 0", ""),
     "follow": ("linux.blood", "ENTRY: i32 = 0x2b0000", "ENTRY: i32 = 0x290000"),
+    "follow-removal": ("linux.blood", "Os.entry(dir, path, ENTRY)",
+                       "Os.entry(dir, path, if remove { 0x290000 } else { ENTRY })"),
+    "chmod-name": ("linux.c", "    return chmod(path, mode) < 0 ? -errno : 0;",
+                   "    char name[4096];\n"
+                   "    ssize_t n = readlink(path, name, sizeof(name) - 1);\n"
+                   "    if (n < 0) return -errno;\n"
+                   "    name[n] = 0;\n"
+                   "    return chmod(name, mode) < 0 ? -errno : 0;"),
+    "mounts": ("linux.c", ".resolve = RESOLVE_NO_XDEV", ".resolve = 0"),
+    "unchecked": ("linux.blood", "mut seen, end, false)", "mut seen, end, true)"),
+    "entries-more": ("linux.blood", "ENTRIES: u64 = 4096", "ENTRIES: u64 = 4097"),
+    "entries-fewer": ("linux.blood", "ENTRIES: u64 = 4096", "ENTRIES: u64 = 4095"),
+    "levels-more": ("linux.blood", "LEVELS: u64 = 32", "LEVELS: u64 = 33"),
+    "levels-fewer": ("linux.blood", "LEVELS: u64 = 32", "LEVELS: u64 = 31"),
 }
 
 lib = Path(sys.argv[1]).resolve()
