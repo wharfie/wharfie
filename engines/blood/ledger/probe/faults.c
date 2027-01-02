@@ -46,7 +46,7 @@ static int before_delete(const char *path) {
 int __real_main(int, char **, char **);
 int __wrap_main(int argc, char **argv, char **envp) {
     if (!fault("rewrite") && !fault("rewrite-spill") && !fault("rewrite-more") &&
-        !fault("spill-only") && !fault("cold-pair"))
+        !fault("spill-only"))
         return __real_main(argc, argv, envp);
     char *path = sqlite3_mprintf("%s/blood.sqlite3", getenv("WHARFIE_DATA_ROOT"));
     sqlite3 *db = NULL;
@@ -54,12 +54,6 @@ int __wrap_main(int argc, char **argv, char **envp) {
     if (!path || !v || !v->xSetSystemCall ||
         sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, NULL) ||
         sqlite3_exec(db, "PRAGMA synchronous=FULL; BEGIN IMMEDIATE", NULL, NULL, NULL)) _exit(73);
-    if (fault("cold-pair")) {
-        if (sqlite3_exec(db, "UPDATE binding SET schema_id='pending'; PRAGMA user_version=1",
-                         NULL, NULL, NULL)) _exit(74);
-        pause_at('K'); // two real before-images, no flush or COMMIT
-        _exit(76);
-    }
     if (!fault("rewrite") && sqlite3_exec(db, "UPDATE authority SET state='FROZEN'", NULL, NULL, NULL)) _exit(74);
     if (fault("rewrite-spill") || fault("spill-only")) {
         const char *sql = fault("spill-only") ? "UPDATE binding SET schema_id='pending'"

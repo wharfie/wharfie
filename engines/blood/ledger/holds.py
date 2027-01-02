@@ -514,28 +514,22 @@ def journal_deadline(f, instrumented):
 
 def reuse_journal(f, instrumented, mode):
     root = private(f.base / ("reuse-" + mode))
-    # Populate even the name index far enough back from the end of its
-    # leaf to leave nonzero bytes after a shorter, real release COMMIT.
-    name = "check" * 10 if mode == "release" else "check"
-    f.start(root, "/" + "x" * 3499 if mode == "inspect" else f.p, name=name)
-    assert f.call(root, "acquire", name=name) == b"acquired 2\n"
+    f.start(root, "/" + "x" * 3499)
+    assert f.call(root, "acquire") == b"acquired 2\n"
     prior = (root / DB).read_bytes()
     original = rows(root)
     journal = root / (DB + "-journal")
-    if mode == "short":
-        interrupted(instrumented, root, "cold-pair")
-    else:
-        with paused(f, root, "commit-write", "enter-commit", name="next", epoch=2) as p:
-            kill(p)  # before COMMIT, populated but unsynced
+    with paused(f, root, "commit-write", "enter-commit", name="next", epoch=2) as p:
+        kill(p)  # before COMMIT, populated but unsynced
     stale = journal.read_bytes()
     inode = journal.stat().st_ino
     assert len(stale) > 8192 and stale[:12] == bytes(12) and (root / DB).read_bytes() == prior
     cold = contents(root)
     f.refused_prefix(root, "start", "MAPPER", raw="{")
-    f.receipt(f.call(root, "inspect", name=name), name=name, state="ACTIVE", epoch=2)
+    f.receipt(f.call(root, "inspect"), state="ACTIVE", epoch=2)
     assert contents(root) == cold
     if mode == "release":
-        interrupted(instrumented, root, "reuse", "release", name=name)
+        interrupted(instrumented, root, "reuse", "release")
     else:
         interrupted(instrumented, root, "rewrite")
     hot = journal.read_bytes()
@@ -544,19 +538,28 @@ def reuse_journal(f, instrumented, mode):
     sector = int.from_bytes(hot[20:24], "big")
     end = sector + len(pages) * 4104
     aligned = (end + sector - 1) // sector * sector
-    if mode == "short":
-        assert pages == [1] and sector == 4096 and len(stale) == sector + 2 * 4104
-        assert len(hot) - aligned == 16
-    else:
-        assert aligned + sector < len(hot)
-    assert hot[aligned:] == stale[aligned:] and hot[aligned] != 0 and hot[aligned:aligned + 8] != MAGIC
+    # The second writer really left everything past its synced records alone.
+    assert aligned + sector < len(hot) and hot[aligned:] == stale[aligned:]
+    if mode != "inspect":
+        # Whole records never end within a header's length of a 512-byte
+        # sector, and a release can reach a zero in the older page. Put
+        # nonzero bytes, or only 16 of them, in that uncovered tail alone.
+        tail = b"x" * 16 if mode == "short" else b"x" * 28 + hot[aligned + 28:]
+        with journal.open("r+b") as raw:
+            raw.seek(aligned)
+            raw.write(tail)
+            raw.truncate()
+        hot = hot[:aligned] + tail
+        assert journal.read_bytes() == hot and journal.stat().st_ino == inode
+        assert journal_pages(root, prior) == [pages]
+    assert hot[aligned] != 0 and hot[aligned:aligned + 8] != MAGIC and (len(hot) - aligned < 28) == (mode == "short")
     print(f"Consecutive deaths ({mode}): same journal inode, old={len(stale)}, synced end={end}, "
           f"next sector={aligned}, nonzero stale tail={len(hot) - aligned} bytes")
     copy = shutil.copytree(root, f.base / (root.name + "-witness"))
     with closing(sqlite3.connect(copy / DB)) as db:
         assert db.execute("PRAGMA user_version").fetchone() == (2,)
     assert (copy / DB).read_bytes() == prior and rows(copy) == original
-    f.receipt(f.call(root, "inspect", name=name), name=name, state="ACTIVE", epoch=2)
+    f.receipt(f.call(root, "inspect"), state="ACTIVE", epoch=2)
     assert (root / DB).read_bytes() == prior and rows(root) == original
     f.start(root, f.p, name="next")
     f.start(root, f.p, True, name="next")
