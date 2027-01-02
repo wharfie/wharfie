@@ -127,25 +127,28 @@ whole attempt. Expect 624 engine results for PRs or 638 for promotion.
 
 The [driver](../driver/CUTS.md#eligibility-and-fencing) records exactly one
 `schedule-bracket` in `order` for each real `before` and `after` timer trial
-at either delay, and for `settings-01/takeover-missing` and `takeover-relative`.
+at either delay, for `settings-01/takeover-missing` and `takeover-relative`,
+and for the good wire trials `split`, `regular-file` and `backpressure`.
 This applies to both builds and to judge exercises. The observation adds
 no token to `actions`, the independently bound `schedule` or the flat result.
-Controlled clocks, ordinary settings workers and other paths that mark
-`wait-committed` without running `first_worker` have no such observation.
+Controlled clocks, ordinary settings workers and all other trials have no
+such observation.
 
 The record has `action`, elapsed `ms` and exactly these seven fields:
 
 - `captureReapedMs` is the latest plausible Unix millisecond of the
   guard's observed group reap. It must fall between first worker invocation
   and `scheduled` inclusive. The wait mark must repeat that same `scheduled`
-  and give `due = scheduled + delayMs`.
+  and give `due = scheduled + delayMs`. A wire trial's mark describes its
+  transport instead, so there `scheduled` has only the bracket's bounds.
 - `privateMs`, `hitMs` and `inspectMs` time the first bytes revealing
   WAITING. The private read is required. `hitMs` is null on release, even
-  for the ignored-arm probe. On instrumented builds the first cut's clock
-  must fall between worker invocation and `hitMs`. `inspectMs` is null only
-  for the paused capture hook (instrumented `timer-replay-01/before`).
+  for the ignored-arm probe, and in wire trials, which arm no cut. Otherwise
+  the first cut's clock must fall between worker invocation and `hitMs`.
+  `inspectMs` is null only for the paused capture hook (instrumented
+  `timer-replay-01/before`).
 - `firstWaitingMs` equals the minimum of the non-null sources and must be
-  at least `scheduled`. When the first worker is killed, every available
+  at least `scheduled`. Once the trial has replaced A, every available
   observation must precede the original due time. All times are integers.
 - `uncertaintyUs` is an integer from 2001 through `4001 + delayMs / 2`
   inclusive. It cannot move the lower bound earlier.
@@ -154,7 +157,8 @@ After first worker dispatch the paused hook records its capture hit and
 two head-4 checkpoints around inspect, then the bracket and wait mark.
 Acknowledgement, release, the wait hit and cleanup follow. Polling records
 the wait hit on instrumented builds, one head-4 checkpoint, the bracket,
-cleanup and the wait mark. Each checkpoint has one entry at epoch 2.
+cleanup and the wait mark. Wire trials record only the checkpoint, bracket
+and wait mark. Each checkpoint has one entry at epoch 2.
 
 The same checks apply to interrupted replays through the last observation
 reached. `short-capture` stops just after the bracket and wait mark, before
@@ -170,6 +174,14 @@ it must follow the committed fire hit. In `before`, acquisition takes at
 most a quarter delay and launch follows acknowledgement by at least a
 quarter delay. Check the independent 10 s dispatch watchdog from eligibility
 even in interrupted replays: a timeout cannot count as `reset-dispatch`.
+That replay's fire must also come at least a full delay after takeover.
+
+The due time is exact. `uncertaintyUs` covers only the offset between the
+two clocks, from 1 through `2001 + delayMs / 2`. A launch may fall before
+the due time by at most that much, and an exec never may. The fire and
+STARTED times cannot be later than the launch, allowing for the same
+uncertainty. These bounds also allow 1 ms because the invocation time is a
+whole millisecond.
 
 For `owner-stuck` and `live-watchdog`, reconcile the [guard clocks](../driver/LAUNCH.md#independent-bounds).
 Both native stages transmit a grant timestamp; the command peer uses
@@ -178,19 +190,46 @@ both clocks, allowing for independent microsecond truncation. A first
 signal of SIGKILL refers to the same attempt and return as escalation.
 `elapsedMs` measures leader exit from the later release endpoint.
 
+In `live-watchdog` the judge stops the guard at its last exit syscall for
+one private read. `judgeHoldUs` is the length of that stop. It must be
+positive there and zero in `owner-stuck`. It extends only the 5 s cleanup
+bound, and `reapedByMs` leaves it out. Both members must have exited before
+the time it covers.
+
+The other three guard trials record `guard-evidence` once. `withheld` must be
+false in `owner-finish`, which confirms the guard's exit, and true in both
+`-unconfirmed` trials, which cut that confirmation. In
+`live-exit-unconfirmed` the record follows `inspect-blocked`, because a live
+owner may not have read its guard's seal any earlier. An expired guard has
+no such record.
+
 ## Checkpoints and cuts
 
-Check the private reads at the actions they support. An empty store still
-requires a head-0 checkpoint on both sides of an unchanged-state probe.
-Admission races record creation and both sides of inspect. The first-use
-race also records a fourth READY read after the contender's refusals.
-Pure codec and identity vectors do not open a store.
+Each trial has one exact log of marks, cut hits, notes, launches and private
+checkpoints. Every record must be present and in the driver's order, so a
+missing read fails even when the actions are complete. Only these can vary:
 
-Match a hit to its worker epoch and position relative to pause, kill,
-requeue and release. For a committed fire use the checkpoint immediately
-after `after-fire` to distinguish fire alone, fire with a claim, and fire
-with STARTED. Check the separate unreleased copy's head-3 reads around
-the physical mutation even when the completed copy passed.
+- the number of read pairs while watching for a retry, or while a drain
+  starts. There must be at least one pair, and a watch must last 10 s;
+- the position of a launch that no cut holds back. It can come on either
+  side of the `released` or `mid-header` hit, and of the release build's
+  `pre-due-inspect`. In `fire-first` it can also come at any point while
+  the old owner resumes and exits;
+- the head after a committed fire.
+
+An interrupted replay must match the same log up to the check that failed.
+
+An empty store still requires a head-0 checkpoint on both sides of an
+unchanged-state probe. Admission races record creation and both sides of
+inspect. The first-use race also records a fourth READY read after the
+contender's refusals. Pure codec and identity vectors do not open a store.
+A checkpoint counts the STARTED events at its head, including one whose
+launch was killed before the handler could record an entry.
+
+Match a hit to its worker epoch. For a committed fire use the checkpoint
+immediately after `after-fire` to distinguish fire alone, fire with a claim,
+and fire with STARTED. Check the separate unreleased copy's head-3 reads
+around the physical mutation even when the completed copy passed.
 
 The three verifier catches follow the separate peer's `after-entry` trial
 and precede its proof exercises. Each replay holds only the calls made with
