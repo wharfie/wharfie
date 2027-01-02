@@ -70,6 +70,14 @@ before path exchange. Descriptor exhaustion, device I/O and loss of the
 guard return `6 IO`. Both failures leave the acquired epoch ACTIVE
 and work READY.
 
+Like the embedded guard, this one keeps supervising through SIGHUP, SIGINT,
+SIGQUIT, SIGTERM, SIGUSR1 and SIGUSR2. Somebody who stops a worker may signal
+all its processes, and the drain still needs the guard. Install the handlers
+before the guard's first byte, because the worker claims nothing until it
+arrives. The application starts with default dispositions and an empty mask,
+whatever the worker inherited. So a signal sent to the activity itself still
+ends it.
+
 Follow `ledger/portable/worker.rs` for epoch/session fencing, then
 `native/guard/portable.rs` for the single release after STARTED. After
 commit and any pause, the worker rechecks the session, head and complete

@@ -26,6 +26,7 @@ use rustix::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2};
 use std::{
     env,
     fs::{self, File},
@@ -60,6 +61,34 @@ fn adopt() -> Result<()> {
 
 fn nonblocking(fd: &impl AsFd) -> Result<()> {
     fcntl_setfl(fd, fcntl_getfl(fd)? | OFlags::NONBLOCK)?;
+    Ok(())
+}
+
+// Somebody may signal every process of a service, or press Ctrl-C. Only this
+// one can finish supervising the activity, so stay, like the embedded guard.
+fn outlast_signals() -> io::Result<()> {
+    for signal in [SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2] {
+        signal_hook::flag::register(signal, Arc::default())?;
+    }
+    Ok(())
+}
+
+// Exec keeps ignored signals and the mask, and so does Command. Undo both,
+// wherever they come from. Call this only between fork and exec.
+fn default_signals() -> io::Result<()> {
+    // SAFETY: these calls are async-signal-safe and use only this frame.
+    unsafe {
+        for signal in 1..=64 {
+            // This fails only for signals that nobody can ignore.
+            libc::signal(signal, libc::SIG_DFL);
+        }
+        let mut none: libc::sigset_t = std::mem::zeroed();
+        if libc::sigemptyset(&mut none) != 0
+            || libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut()) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
     Ok(())
 }
 
@@ -283,13 +312,13 @@ impl Pipes {
             .stdout(writer);
         let cwd = scratch.dir.as_raw_fd();
         // SAFETY: the pinned descriptor stays open through spawn and is
-        // CLOEXEC. The child only calls async-signal-safe fchdir here.
+        // CLOEXEC. The child only makes async-signal-safe calls here.
         unsafe {
             command.pre_exec(move || {
                 if libc::fchdir(cwd) != 0 {
                     return Err(io::Error::last_os_error());
                 }
-                Ok(())
+                default_signals()
             });
         }
         Ok(Self {
@@ -893,6 +922,8 @@ impl Write for Handshake<'_> {
 }
 
 pub(crate) fn guard() -> Result<()> {
+    // The owner claims nothing before our first byte, which follows this.
+    outlast_signals()?;
     let mut channel = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
     // The owner queues the deadline before spawning this trusted process.
     let mut deadline = [0; 8];
@@ -1393,6 +1424,49 @@ pub(crate) mod tests {
         assert!(fs::read_dir(&scratch.path)?.next().is_none());
         assert!(scratch.remove().is_err());
         fs::remove_dir(&scratch.path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn an_activity_starts_with_default_signals() -> Result<()> {
+        const PROBE: &str = "WHARFIE_TEST_GUARD_SIGNALS";
+        if env::var_os(PROBE).is_some() {
+            outlast_signals()?;
+            // Only builtins: another program could change its own signals.
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-ec")
+                .arg(r#"while read -r line; do echo "$line"; done < "/proc/$$/status""#);
+            let mut pipes = Pipes::new(cmd, true)?;
+            ensure!(pipes.command.status()?.success());
+            drop(pipes.command);
+            let mut status = String::new();
+            pipes.output.read_to_string(&mut status)?;
+            for set in ["SigBlk", "SigIgn"] {
+                let empty = format!("{set}:\t{:016x}", 0);
+                ensure!(status.lines().any(|line| line == empty), "{status}");
+            }
+            return Ok(());
+        }
+        let mut guard = Command::new(env::current_exe()?);
+        guard
+            .arg("an_activity_starts_with_default_signals")
+            .env(PROBE, "1");
+        // The worker could have inherited either from whoever started it.
+        // SAFETY: these calls are async-signal-safe and use only this frame.
+        unsafe {
+            guard.pre_exec(|| {
+                let mut blocked: libc::sigset_t = std::mem::zeroed();
+                if libc::sigemptyset(&mut blocked) != 0
+                    || libc::sigaddset(&mut blocked, SIGTERM) != 0
+                    || libc::sigprocmask(libc::SIG_BLOCK, &blocked, std::ptr::null_mut()) != 0
+                    || libc::signal(libc::SIGTSTP, libc::SIG_IGN) == libc::SIG_ERR
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        ensure!(guard.status()?.success());
         Ok(())
     }
 

@@ -1914,12 +1914,55 @@ fn request_drain(t: &Trial, root: &Path) -> Result<Owner> {
         t.engine(root, &["drain", "--epoch", "2", "--json"])
             .spawn()?,
     );
+    wait_for_draining(t, root)?;
+    Ok(drainer)
+}
+
+fn wait_for_draining(t: &Trial, root: &Path) -> Result<()> {
     let start = Instant::now();
     while t.read(root)?["authority"]["state"] != "DRAINING" {
         ensure!(start.elapsed() < Duration::from_secs(10));
         thread::sleep(Duration::from_millis(20));
     }
-    Ok(drainer)
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the hosted native witness"]
+fn a_drain_finishes_its_activity_although_the_guard_is_signalled_too() -> Result<()> {
+    for program in [ENGINE, &env::var("PORTABLE_RELEASE")?] {
+        signalled_drain(Trial::stage(program)?)?;
+    }
+    Ok(())
+}
+
+fn signalled_drain(t: Trial) -> Result<()> {
+    use rustix::process::Signal;
+    let root = t.root("signalled")?;
+    let (owner, mut input) = hold_input(&t, &root)?;
+    let guard = child_of(owner.0.id())?;
+    signal(owner.0.id(), Signal::TERM)?;
+    wait_for_draining(&t, &root)?;
+    for sent in [
+        Signal::HUP,
+        Signal::INT,
+        Signal::QUIT,
+        Signal::TERM,
+        Signal::USR1,
+        Signal::USR2,
+    ] {
+        signal(guard, sent)?;
+    }
+    // The activity cannot finish before this, so the guard gets them first.
+    input.write_all(b"alpha\n")?;
+    drop(input);
+    exited(owner, 0, "")?;
+    let state = t.read(&root)?;
+    ensure!(state["authority"]["state"] == "IDLE");
+    let run = &state["runs"][0];
+    ensure!(run["head"] == 4 && run["cursor"]["current"]["status"] == "WAITING");
+    ensure!(run["attempts"][0]["status"] == "COMPLETED");
+    Ok(())
 }
 
 fn interrupted_drain(t: Trial) -> Result<()> {
