@@ -119,7 +119,7 @@ jobs:
       - name: Compare transcripts and identities with Wharfie's own
         working-directory: sdk/rust
         run: |
-          cargo build --locked --package conformance-guest --package resident-apps
+          cargo build --locked --package conformance-guest --package steady-file-example --package resident-apps
           node --test --test-timeout=60000 tests/protocol.test.mjs apps/identity.test.mjs
       - name: Build and run a separate Cargo project on the resident
         run: |

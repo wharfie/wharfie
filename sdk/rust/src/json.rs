@@ -284,9 +284,10 @@ fn canonical_order(key: &str) -> (u32, Vec<u16>) {
     (index.unwrap_or(u32::MAX), key.encode_utf16().collect())
 }
 
-/// Write JSON in the portable contract's canonical form, which two values share
-/// exactly when they are equal. Object keys that are array indexes come first,
-/// in numeric order. The others follow in order of their UTF-16 code units.
+/// Write JSON in the portable contract's canonical form. Two values that mean
+/// the same JSON, such as `1` and `1.0`, have the same text. Object keys that
+/// are array indexes come first, in numeric order. The others follow in order
+/// of their UTF-16 code units.
 pub fn canonical(value: &Value) -> String {
     match value {
         Value::Array(items) => {

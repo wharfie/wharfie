@@ -29,7 +29,7 @@ fn application(app_id: &str, activities: &[&str], plans: Vec<(&str, Vec<Step>)>)
 
 fn steady_file() -> Application {
     let check = vec![
-        Step::activity("capture", "capture", Input::WorkflowInput {}),
+        Step::activity("capture", "capture", Input::WorkflowInput),
         Step::timer("wait", 2_000),
         Step::activity("verify", "verify", Input::output_of("capture")),
     ];
@@ -45,7 +45,7 @@ fn steady_file() -> Application {
 fn example() -> (Application, Map<String, Value>) {
     let literal = |value| Input::Literal { value };
     let flow = vec![
-        Step::activity("first", "echo", Input::WorkflowInput {}),
+        Step::activity("first", "echo", Input::WorkflowInput),
         Step::activity("copy", "echo", Input::output_of("first")),
         Step::timer("wait", 2_000),
         Step::activity("clock", "echo", Input::output_of("wait")),
@@ -60,7 +60,7 @@ fn example() -> (Application, Map<String, Value>) {
     let interrupt = vec![Step::Activity {
         id: "pause".into(),
         activity: "pause".into(),
-        input: Input::WorkflowInput {},
+        input: Input::WorkflowInput,
         timeout_ms: Some(1_500),
     }];
     let app = application(

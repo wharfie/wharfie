@@ -17,7 +17,7 @@
 //!
 //! let check = Workflow {
 //!     steps: vec![
-//!         Step::activity("capture", "capture", Input::WorkflowInput {}),
+//!         Step::activity("capture", "capture", Input::WorkflowInput),
 //!         Step::timer("wait", 2_000),
 //!         Step::activity("verify", "verify", Input::output_of("capture")),
 //!     ],
@@ -124,7 +124,7 @@ impl Step {
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum Input {
     /// The workflow's whole input, as the mapper returned it.
-    WorkflowInput {},
+    WorkflowInput,
     /// The whole output of an earlier step.
     StepOutput {
         /// The ID of that step.
@@ -157,26 +157,26 @@ impl Workflow {
             let (Step::Activity { id, .. } | Step::Timer { id, .. } | Step::Signal { id }) = step;
             ensure(logical_id(id), "a step ID is invalid")?;
             ensure(!earlier.contains(&id), "a step ID is repeated")?;
-            if let Step::Timer { delay_ms, .. } = step {
-                ensure(*delay_ms > 0, "a timer needs a delay")?;
-            }
-            if let Step::Activity {
-                activity,
-                input,
-                timeout_ms,
-                ..
-            } = step
-            {
-                ensure(activities.contains(activity), "an activity is undeclared")?;
-                ensure(*timeout_ms != Some(0), "a timeout must be positive")?;
-                match input {
-                    Input::WorkflowInput {} => {}
-                    Input::StepOutput { step } => {
-                        ensure(earlier.contains(&step), "an input needs an earlier step")?;
-                    }
-                    Input::Literal { value } => {
-                        let shallow = within_depth(value, MAX_PORTABLE_DEPTH);
-                        ensure(shallow, "a literal exceeds 64 levels")?;
+            match step {
+                Step::Signal { .. } => {}
+                Step::Timer { delay_ms, .. } => ensure(*delay_ms > 0, "a timer needs a delay")?,
+                Step::Activity {
+                    activity,
+                    input,
+                    timeout_ms,
+                    ..
+                } => {
+                    ensure(activities.contains(activity), "an activity is undeclared")?;
+                    ensure(*timeout_ms != Some(0), "a timeout must be positive")?;
+                    match input {
+                        Input::WorkflowInput => {}
+                        Input::StepOutput { step } => {
+                            ensure(earlier.contains(&step), "an input needs an earlier step")?;
+                        }
+                        Input::Literal { value } => {
+                            let shallow = within_depth(value, MAX_PORTABLE_DEPTH);
+                            ensure(shallow, "a literal exceeds 64 levels")?;
+                        }
                     }
                 }
             }
