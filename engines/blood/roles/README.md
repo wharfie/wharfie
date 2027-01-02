@@ -111,6 +111,10 @@ bound available, even if the sibling stops immediately after publishing.
 An inconsistent interval fails with `IO`.
 
 For a successful exec at `E`, the observations establish `lower ≤ E ≤ upper`.
+`E` is the release of the close-on-exec status writer, before the handler's
+first instruction. Linux can defer that release from the image switch to
+the return to user mode. A traced exec releases it before the exec stop,
+so the hosted checks cannot measure that scheduling gap.
 The five-second limit has two consequences:
 
 - Accept only if the valid frame, EOF, clean exit and confirmed group reap
