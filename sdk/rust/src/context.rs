@@ -588,12 +588,14 @@ impl Context {
     }
 
     /// [`Self::checkpoint`], except that a portable handler can still log its
-    /// cleanup after a cancellation.
+    /// cleanup after a cancellation. Look only once: a second look could find a
+    /// cancellation that the first one missed, and refuse the log for it.
     fn check_log(&self) -> Result<(), ActivityError> {
-        if self.portable && self.interruption() == Some(Interruption::Cancelled) {
-            return Ok(());
+        match self.interruption() {
+            None => Ok(()),
+            Some(Interruption::Cancelled) if self.portable => Ok(()),
+            Some(_) => Err(ActivityError::new("interrupted", "Attempt interrupted.")),
         }
-        self.checkpoint()
     }
 
     /// Record an ordered log entry. `fields` must serialize to a JSON object;
@@ -768,6 +770,9 @@ mod tests {
             let kind = |frame: &Vec<u8>| json::decode(frame).unwrap()["type"].clone();
             let sent: Vec<_> = frames.iter().map(kind).collect();
             assert_eq!(sent, expected);
+            // A log that was dropped while it waited leaves no gap.
+            let number = |frame: &Vec<u8>| json::decode(frame).unwrap()["sequence"].clone();
+            assert!(frames.iter().map(number).eq(1..=frames.len()));
         }
     }
 
