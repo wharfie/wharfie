@@ -1065,6 +1065,9 @@ impl Handoff {
             channel.until = channel.until.min(monotonic()? + GRACE);
             codec::write(&mut channel, &codec::canonical(start))?;
             read_ack(&mut channel)?;
+            // The caller checked its fence. A takeover must still wait.
+            #[cfg(all(feature = "portable-test", debug_assertions))]
+            crate::portable::control::delivery("before-grant", start)?;
             let release = monotonic()?;
             let grant = u64::try_from(release.as_nanos())?.to_be_bytes();
             ensure!(channel.write(&grant)? == grant.len(), "partial release");

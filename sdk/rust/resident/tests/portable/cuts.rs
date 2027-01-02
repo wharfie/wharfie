@@ -34,6 +34,7 @@ pub(super) fn key(run: &Value, case: &str, boundary: &str, epoch: i64) -> Value 
         boundary,
         "claimed"
             | "started"
+            | "before-grant"
             | "released"
             | "mid-header"
             | "withhold-exit"
@@ -1763,6 +1764,61 @@ fn takeover_observes_the_same_session_but_the_latest_committed_fire() -> Result<
     assert_eq!(events[4]["observedAtUnixMs"], due);
     assert_eq!(events[5]["epoch"], 3);
     t.drain(&root, new, 3)
+}
+
+#[test]
+#[ignore = "requires the hosted native witness"]
+fn a_takeover_cannot_commit_between_the_last_fence_check_and_the_grant() -> Result<()> {
+    let t = Trial::new()?;
+    let root = t.root("before-grant")?;
+    t.start(&root)?;
+    let ready = t.read(&root)?;
+    let cut = |boundary| key(&ready["runs"][0], "stale-owner-01", boundary, 2);
+    let (mut gate, peer) = arm(None, &[cut("prepared"), cut("before-grant")])?;
+    let old = t.worker(&root, None, Some(&peer))?;
+    drop(peer);
+    ensure!(receive(&mut gate)?["hit"] == cut("prepared"));
+    let (mut takeover, peer) = arm(None, &[cut("takeover-observed")])?;
+    let new = thread::scope(|scope| -> Result<Owner> {
+        let request = scope.spawn(|| t.worker(&root, Some(2), Some(&peer)));
+        ensure!(receive(&mut takeover)?["hit"] == cut("takeover-observed"));
+        send(&mut gate, &json!({"clockUnixMs":null}))?;
+        ensure!(receive(&mut gate)?["hit"] == cut("before-grant"));
+        // The owner has five seconds from here to the grant.
+        send(&mut takeover, &json!({"clockUnixMs":null}))?;
+        let ledger = File::open(root.join("portable-rust/ledger"))?;
+        let start = Instant::now();
+        while !committing(&ledger)? {
+            ensure!(start.elapsed() < Duration::from_secs(3), "no commit");
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Without the owner's reader the commit takes milliseconds.
+        thread::sleep(Duration::from_millis(500));
+        ensure!(committing(&ledger)? && !request.is_finished());
+        send(&mut gate, &json!({"clockUnixMs":null}))?;
+        request.join().unwrap()
+    })?;
+    exited(old, 4, "STALE_EPOCH\n")?;
+    ensure!(fs::read(t.stage.path().join("witness/synced"))? == [1]);
+    let run = &t.read(&root)?["runs"][0];
+    ensure!(run["head"] == 4 && run["cursor"]["disposition"] == "ACTIVITY_UNCERTAIN");
+    t.drain(&root, new, 3)
+}
+
+// Whether a commit holds SQLite's pending byte, which it keeps locked while
+// it waits for readers. This must not read the ledger: that would wait too.
+fn committing(ledger: &File) -> Result<bool> {
+    let mut lock = libc::flock {
+        l_type: libc::F_RDLCK as _,
+        l_whence: libc::SEEK_SET as _,
+        l_start: 0x4000_0000,
+        l_len: 1,
+        l_pid: 0,
+    };
+    // SAFETY: F_GETLK takes no lock. It only fills in this struct.
+    let rc = unsafe { libc::fcntl(ledger.as_raw_fd(), libc::F_GETLK, &mut lock) };
+    ensure!(rc == 0, "F_GETLK: {}", io::Error::last_os_error());
+    Ok(i32::from(lock.l_type) != libc::F_UNLCK)
 }
 
 // A FIFO as the application input lets this test observe the real open

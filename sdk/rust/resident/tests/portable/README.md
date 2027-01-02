@@ -94,3 +94,7 @@ delivery permissions, check the queued zero or two bytes after owner
 death, and stop a worker with a split `fire-before-commit` reply. A late
 reply must leave WAITING at head 4. The release build has no control
 reader or mid-header pause.
+
+`before-grant` pauses the owner between its last fence check and the
+grant. A takeover that starts to commit then must wait for the owner's
+reader, which stays open until the guard acknowledges the launch.
