@@ -23,6 +23,7 @@ from contract import Violation, canonical, decoded
 from foreign.files import capture, materialize
 from foreign.tests.images import image
 from roots import contender
+from test_publication import rust_admission, rust_example
 from trial import Trial, build, contents
 
 
@@ -120,8 +121,11 @@ class Ready(unittest.TestCase):
         absent = dict(observationVersion=1, store=None, authority=None, runs=[], work=[], holds=[])
 
         def start(t, op):
+            # Publication proves every cell of a new store first, so only a
+            # complete image can show that the epoch is checked as well.
             self.assertEqual(op, "start")
-            self.seed(t)
+            self.source = t.root
+            rust_admission(t, rust_example(t))
             return {}
 
         self.enterContext(patch.object(Trial, "call", autospec=True, side_effect=start))

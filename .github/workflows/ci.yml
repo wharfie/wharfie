@@ -325,10 +325,15 @@ jobs:
           npm ci --no-audit --no-fund
           node --input-type=module -e "import 'lmdb'"
       - run: python3 -I -B -S conformance/v1/qualification/test_build_verify.py -v
+      # Report every failing suite at once. The builds below need them all to pass.
       - run: python3 -I -B -S conformance/v1/qualification/test_ready.py -v
+        if: ${{ !cancelled() }}
       - run: python3 -I -B -S conformance/v1/qualification/test_subjects.py -v
+        if: ${{ !cancelled() }}
       - run: python3 -I -B -S conformance/v1/qualification/test_receipts.py -v
+        if: ${{ !cancelled() }}
       - run: python3 -I -B -S conformance/v1/qualification/test_paired.py -v
+        if: ${{ !cancelled() }}
       - name: Build both engines and their shared witnesses
         run: |
           [[ ! -e "$RUNNER_TEMP/paired" && ! -L "$RUNNER_TEMP/paired" ]]
