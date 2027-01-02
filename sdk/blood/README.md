@@ -71,7 +71,7 @@ priv fn workflow_input(args: Vec<std.bytes.Bytes>) -> Option<std.json.Value> {
     .Some(wharfie.object([("name", wharfie.text(name))]))
 }
 
-priv fn activity() -> u8 needs { std.os.Libc, std.sys.Clock } {
+priv fn activity() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock } {
     try {
         wharfie.serve(greeter().activities) { call, mut attempt => try greet(call, mut attempt) }?
         0
@@ -111,19 +111,28 @@ priv fn greet(call: wharfie.Call, mut attempt: wharfie.Attempt) -> std.json.Valu
   timeouts.
 - **CLI:** your ordinary command line. The SDK adds nothing to it.
 - **Mapper:** turn the arguments into the workflow's input, or `.None` to refuse
-  them. Don't read files, settings or the clock here.
+  them. Don't read files, settings or the clock here, and don't print. `reply`
+  returns 2 for a refusal or a value that it can't send. A trap exits 101 and an
+  unhandled failure exits 1, so the host never takes a crash for a refusal.
 - **Activity:** return a JSON value or fail with `wharfie.Failure`. `serve`
   calls you at most once, and not at all if the host has already cancelled, the
-  deadline has passed or the activity isn't in the list.
+  deadline has passed or the activity isn't in the list. It refuses a process
+  that was given arguments.
 
 Inside an activity:
 
 - Call `attempt.wait(ms)` instead of sleeping, and `attempt.wait(0)` during long
-  work. When it returns an interruption, clean up and return. Nothing else can
-  stop your code, and a result returned after an interruption is dropped.
-- Call `attempt.log` for anything worth keeping. Stderr is discarded, and
-  printing to stdout corrupts the protocol.
+  work. When it returns an interruption, the result no longer matters. Only
+  `.Cancelled` leaves time to clean up, so finish within a few seconds. On
+  `.Expired` or `.Broken`, return at once. The SDK can't stop your code. The host
+  kills it instead, and then can't tell what it did.
+- Call `attempt.log` for anything worth keeping. While `serve` runs, stdin is
+  empty and anything printed goes to stderr, which the host discards.
+- An attempt can send 256 logs and 8 MiB of them. Each log, result or failure
+  must fit in a 1 MiB frame. One that is invalid or over a limit ends the attempt
+  as `protocol-failed`, even if its work is done.
 - Keep child processes in the same process group, and end them before you return.
+  A program that they run can't reach the host's pipes.
 - If this process is lost, the host can't tell whether an effect happened. Another
   attempt has the same revision, run and invocation IDs and a new attempt ID, so
   build an [idempotency key](../../docs/guides/rust-applications.md#use-an-idempotency-key-in-another-system)
@@ -138,18 +147,24 @@ nest 64 levels.
 
 [`example`](example) has the kit's [declarations](example/app/app.blood),
 [compiler probe](example/compiler/main.blood) and
-[handler](example/handler/main.blood). On Ubuntu 24.04 x64 with Clang and
-LLD 18.1.3, from a clean checkout:
+[handler](example/handler/main.blood), and a
+[handler that misbehaves](example/misuse/main.blood) for the SDK's own checks. On
+Ubuntu 24.04 x64 with Clang and LLD 18.1.3, from a clean checkout:
 
 ```sh
 bash sdk/blood/example/build.sh "$HOME/blood-example"
 ```
 
 The script checks the SDK and compiler tools against
-[`sources.lock`](example/sources.lock), builds outside the checkout and prints
-both SHA-256 digests. [Portable SDK Blood](../../.github/workflows/portable-sdk-blood.yml)
-compares two clean builds, runs every kit case, and builds and runs the handler
-above. After changing the SDK, stage it and put the result of
+[`sources.lock`](example/sources.lock), builds these and the handler above outside
+the checkout, and prints the digests of the kit's two programs.
+
+[Portable SDK Blood](../../.github/workflows/portable-sdk-blood.yml) compares two
+clean builds and runs every kit case. It also runs [checks](example/checks.py) for
+what the kit leaves out, and [controls](example/controls.py) that take out one guard
+at a time to show that the checks would notice.
+
+After changing the SDK, stage it and put the result of
 `git write-tree --prefix=sdk/blood/wharfie/` in the lock.
 
 The SDK has its own JSON and frame code. It shares none with

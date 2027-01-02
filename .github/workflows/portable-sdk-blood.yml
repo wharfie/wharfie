@@ -31,7 +31,7 @@ jobs:
   build:
     name: Blood SDK / clean build ${{ matrix.copy }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -50,7 +50,7 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends lld-18
           fi
-      - name: Build the locked compiler probe and handler
+      - name: Build the locked example and the guide's handler
         run: bash sdk/blood/example/build.sh "$ROOT"
       - name: Prove that no engine library is linked
         shell: bash
@@ -78,37 +78,11 @@ jobs:
           cat "$ROOT/refusal"
           grep -F codec "$ROOT/refusal"
           test ! -e "$ROOT/unexpected"
-      - name: Build and run the guide's handler
-        run: |
-          tools="$PWD/experiments/blood-runtime/toolchain"
-          readme="$PWD/sdk/blood/README.md"
-          mkdir -p "$ROOT/guide/handler"
-          cp -R "$ROOT/example/wharfie" "$ROOT/guide"
-          cd "$ROOT/guide"
-          # The guide's Blood blocks are these three files, in order.
-          awk -v names='workspace.blood handler/package.blood handler/main.blood' '
-            BEGIN { split(names, file, " ") }
-            /^```/ { on = ($0 == "```blood"); n += on; next }
-            on { print > (file[n]) }
-          ' "$readme"
-          cd handler
-          bash "$tools/build.sh" "$ROOT" handler.main "$ROOT/greeter"
-          python3 -I - "$ROOT/greeter" <<'EOF'
-          import json, struct, subprocess, sys
-          ids = ["wrv1_" + "v" * 43, "wfr_" + "r" * 43, "wfi_" + "i" * 43]
-          start = json.dumps({
-              "protocol": "wharfie.activity", "protocolVersion": 1, "type": "start",
-              "revisionId": ids[0], "runId": ids[1], "invocationId": ids[2],
-              "attemptId": "wla_" + "a" * 43, "activityId": "greet", "fencingToken": "fence",
-              "input": {"name": "Ada"}, "caller": {"metadata": {}},
-          }).encode()
-          output = subprocess.run(
-              [sys.argv[1]], input=struct.pack(">I", len(start)) + start, timeout=10, check=True,
-              env={"WHARFIE_NATIVE_MODE": "activity"}, stdout=subprocess.PIPE,
-          ).stdout
-          result = {"greeting": "Hello, Ada", "key": ["greeter", *ids]}
-          assert json.dumps(result, separators=(",", ":")).encode() in output, output
-          EOF
+      - name: Check what the locked kit leaves out
+        run: python3 -I sdk/blood/example/checks.py "$ROOT"
+      - name: Show that each check fails without its guard
+        if: matrix.copy == 1
+        run: python3 -I sdk/blood/example/controls.py "$ROOT"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: blood-sdk-${{ matrix.copy }}

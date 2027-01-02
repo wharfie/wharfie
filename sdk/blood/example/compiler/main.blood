@@ -3,7 +3,8 @@
 namespace compiler
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
-    let changes = std.sys.Stdio.read_all_bytes(wharfie.MAX_BODY)?
+    // Reading fails once there is more than this.
+    let changes = std.sys.Stdio.read_all_bytes(wharfie.MAX_BODY) ?? return 64
     let output = try { compile(std.os.args(), changes)? } catch { wharfie.Invalid {} => return 64 }
     std.sys.Stdio.write_out(output)?
     0
@@ -21,11 +22,13 @@ priv fn compile(args: Vec<str>, changes: [u8]) -> str fails { wharfie.Invalid } 
             let fixed = local()?
             let contract = overlay(app.sdk_example().contract(fixed), changed)?
             wharfie.validate(contract, fixed)?
-            wharfie.canonical(wharfie.object([
+            let output = wharfie.canonical(wharfie.object([
                 ("kind", wharfie.text("wharfie.sdk.example")),
                 ("exampleVersion", std.json.Value.from_u64(1)),
                 ("contract", move contract),
             ]))?
+            if output.len() > wharfie.MAX_BODY { fail wharfie.Invalid {} }
+            output
         }
         _ => fail wharfie.Invalid {}
     }

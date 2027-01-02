@@ -52,9 +52,10 @@ pub struct Failure {
 /// Why an activity should stop. After any of these its return value no longer matters.
 @derive(Copy, Eq)
 pub enum Interruption {
-    /// The host cancelled. Cleanup, including logs, may continue.
+    /// The host cancelled. Cleanup, including logs, may continue for a few seconds.
     Cancelled
-    /// The deadline passed first. Later logs are dropped.
+    /// The deadline passed first. Later logs are dropped. Becomes `Cancelled` if a cancel that the
+    /// host accepted in time arrives late.
     Expired
     /// The host or the activity broke the protocol. Later logs are dropped.
     Broken
@@ -63,8 +64,12 @@ pub enum Interruption {
 @derive(Copy, Eq)
 pub enum Level { Trace, Debug, Info, Warn, Error }
 
-/// One running attempt. While it exists only the SDK may read stdin or write stdout.
+/// One running attempt. Only the SDK can reach the host's pipes: stdin is empty from now on, and
+/// whatever this process or its children print goes to stderr.
 pub struct Attempt {
+    priv input: i32
+    priv output: i32
+    priv chunk: std.bytes.Bytes
     priv id: str
     priv deadline: Option<u64>
     priv inbox: std.bytes.Bytes
@@ -78,15 +83,25 @@ pub struct Attempt {
 priv const PREFIX: u64 = 4
 priv const MAX_LOGS: u64 = 256
 priv const MAX_LOG_BYTES: u64 = 8388608
+// The most that one read takes.
+priv const CHUNK: u64 = 65536
+// Linux's commands for fcntl, which std.os doesn't name.
+priv const F_DUPFD: i32 = 0
+priv const F_DUPFD_CLOEXEC: i32 = 1030
 
 /// Serves the activity role: reads one start, calls `run` at most once and writes one terminal.
 /// `activities` are the names the application declares. Fails before writing anything if the
-/// first frame isn't a valid start, because then there is no attempt to answer for.
+/// process has arguments or the first frame isn't a valid start, because then there is no attempt
+/// to answer for.
 pub fn serve(
     activities: Vec<str>,
     run: |Call, mut Attempt| -> Result<std.json.Value, Failure>,
-) needs { std.os.Libc, std.sys.Clock } fails { Invalid } {
+) needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { Invalid } {
+    if std.os.args_bytes().len() > 0 { fail Invalid {} }
+    let input = take(0) ?? fail Invalid {}
+    let output = take(1) ?? fail Invalid {}
     let attempt = Attempt {
+        input, output, chunk: std.bytes.Bytes.zeroed(CHUNK),
         id: "", deadline: .None, inbox: std.bytes.Bytes.new(), eof: false,
         sequence: 0, log_bytes: 0, stopped: .None
     }
@@ -106,8 +121,11 @@ pub fn serve(
         let result = run(call, mut attempt)
         try attempt.outcome(result)
     } else { .None }
+    let stop = attempt.wait(0)
+    // Part of a cancel is here, so the host has accepted it. No result or deadline may cross it.
+    if !attempt.inbox.is_empty() { stop = .Some(.Broken) }
     // An undeclared activity or an unencodable result leaves no reply.
-    let bytes = match attempt.wait(0) {
+    let bytes = match stop {
         .Some(why) => attempt.interrupted(why)?
         .None => reply ?? attempt.interrupted(.Broken)?
     }
@@ -123,16 +141,18 @@ pub fn Attempt.wait(mut a: Attempt, ms: u64) -> Option<Interruption> needs { std
     loop {
         let (read, _) = a.pump([], timeout.to_i32())
         a.read_control()
-        if a.stopped is .Some(_) { return a.stopped }
-        // Take everything the host has already sent before looking at the clock.
+        if a.stopped is .Some(.Broken) { return a.stopped }
+        // Take everything the host has already sent before answering or looking at the clock.
         if read > 0 {
             timeout = 0
             continue
         }
+        if a.stopped is .Some(_) { return a.stopped }
         // Look at least once a second, in case someone steps the wall clock.
         timeout = std.num.min(until.saturating_sub(std.sys.Clock.now() / 1000000), 1000)
         if a.deadline is .Some(deadline) {
-            let now = (std.sys.Clock.wall().ns / 1000000).to_u64()
+            // A clock set before 1970 reads as 0. A negative number would wrap.
+            let now = (std.num.max(std.sys.Clock.wall().ns, 0) / 1000000).to_u64()
             if now >= deadline {
                 a.stopped = .Some(.Expired)
                 return a.stopped
@@ -234,30 +254,43 @@ priv fn Attempt.send(mut a: Attempt, bytes: [u8]) needs { std.os.Libc } {
     }
 }
 
+// Moves descriptor `fd` where a child can't inherit it. /dev/null takes the place of stdin, and
+// stderr that of stdout.
+priv fn take(fd: i32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    let own = std.os.Libc.fcntl(fd, F_DUPFD_CLOEXEC, 3)?
+    std.os.close(std.os.from_raw(fd))?
+    // Each of these returns the lowest free descriptor, which is the one just closed.
+    let _ = if fd == 0 {
+        std.os.Libc.open("/dev/null", std.os.O_RDONLY, 0u32)?
+    } else {
+        std.os.Libc.fcntl(2, F_DUPFD, fd)?
+    }
+    own
+}
+
 // Waits for either pipe, then reads host bytes and writes `out` at most once each. Returns the
 // byte counts. There is no one left to report a broken pipe to, so that ends the process.
 priv fn Attempt.pump(mut a: Attempt, out: [u8], timeout: i32) -> (u64, u64) needs { std.os.Libc } {
     // One whole frame is all the host may send now. Leave anything far beyond it in the pipe.
     let reading = !a.eof && a.inbox.len() <= PREFIX + MAX_BODY
-    let fds = std.os.poll_batch(if reading { 0 } else { -1 }, std.os.POLLIN)
+    let fds = std.os.poll_batch(if reading { a.input } else { -1 }, std.os.POLLIN)
     fds.items[1] = std.os.PollFd {
-        fd: if out.len() > 0 { 1 } else { -1 }, events: std.os.POLLOUT, revents: 0
+        fd: if out.len() > 0 { a.output } else { -1 }, events: std.os.POLLOUT, revents: 0
     }
     let read: u64 = 0
     let written: u64 = 0
     try {
         let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(2), timeout)?
         if fds.items[0].revents != 0 {
-            let chunk = std.bytes.Bytes.zeroed(65536)
-            let space = chunk.slice_mut(0, 65536)
-            read = std.os.Libc.read(0, mut space)?.to_u64()
-            a.inbox.push_bytes(chunk.view_range(0, read))
+            let space = a.chunk.slice_mut(0, CHUNK)
+            read = std.os.Libc.read(a.input, mut space)?.to_u64()
+            a.inbox.push_bytes(a.chunk.view_range(0, read))
             a.eof = read == 0
         }
-        if fds.items[1].revents != 0 { written = std.os.Libc.write(1, out)?.to_u64() }
+        if fds.items[1].revents != 0 { written = std.os.Libc.write(a.output, out)?.to_u64() }
     } catch {
         std.os.Errno { code } => {
-            if code != std.os.EINTR { std.os.exit(1) }
+            if code != std.os.EINTR && code != std.os.EAGAIN { std.os.exit(1) }
         }
     }
     (read, written)
@@ -272,10 +305,11 @@ priv fn Attempt.frame_end(a: Attempt) -> Option<u64> fails { Invalid } {
     if a.inbox.len() < PREFIX + size { .None } else { .Some(PREFIX + size) }
 }
 
-// After the start the host may send one matching cancel and nothing else.
+// After the start the host may send one matching cancel and nothing else. It sends one only if it
+// accepted it before the deadline, so a cancel still wins after the SDK has seen the clock run out.
 priv fn Attempt.read_control(mut a: Attempt) {
     let cancelled = a.stopped is .Some(.Cancelled)
-    if a.inbox.is_empty() || (a.stopped is .Some(_) && !cancelled) { return }
+    if a.inbox.is_empty() || a.stopped is .Some(.Broken) { return }
     let valid = try {
         let end = a.frame_end()?
         if end is .None && !a.eof && !cancelled { return }

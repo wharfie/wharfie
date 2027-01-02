@@ -1,5 +1,5 @@
 // build.sh adds the locked SDK as the `wharfie` member.
 Workspace {
-    members: ["wharfie", "app", "compiler", "handler"]
+    members: ["wharfie", "app", "compiler", "handler", "misuse"]
     toolchain: "0.0.30"
 }

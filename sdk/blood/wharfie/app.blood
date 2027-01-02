@@ -70,12 +70,15 @@ pub fn m1() -> std.json.Value fails { Invalid } {
 /// locks and the payload digests.
 pub fn describe(contract: std.json.Value) -> std.json.Value fails { Invalid } {
     validate(contract, m1()?)?
-    object([
+    let descriptor = object([
         ("kind", text("wharfie.portable.descriptor")),
         ("descriptorVersion", std.json.Value.from_u64(1)),
         ("revisionScheme", text("wharfie:portable-revision:v1")),
         ("contract", contract.clone()),
     ])
+    // The size limit is for the whole document, so the longest contract doesn't fit.
+    if canonical(descriptor)?.len() > MAX_BODY { fail Invalid {} }
+    descriptor
 }
 
 /// Projects `app` onto JSON beside a profile's `fixed` members, without checking either.
@@ -242,9 +245,10 @@ priv fn items(value: std.json.Value, key: str) -> Vec<std.json.Value> fails { In
     [found[i].clone() for i in 0..found.len()]
 }
 
-// Numbers are canonical by now, so only an integer's spelling parses here.
+// An author may have spelled the number any way, such as `1.0`. Only an integer's canonical
+// spelling parses here.
 priv fn positive(value: std.json.Value, key: str) -> u64 fails { Invalid } {
-    let n = field(value, key)?.as_u64() ?? fail Invalid {}
+    let n = std.num.parse_u64(canonical(field(value, key)?)?) ?? fail Invalid {}
     if n == 0 || n > SAFE_INTEGER { fail Invalid {} }
     n
 }

@@ -69,8 +69,9 @@ priv fn write(mut out: std.bytes.Bytes, value: std.json.Value, left: u64) fails 
         .Bool { value: b } => out.push_str(if b { "true" } else { "false" })
         .Str { value: s } => quote(mut out, s)
         .Number { value: n } => {
-            // Number.text is an open field: it may not even be a number.
+            // Number.text is an open field: it may not be a number, or may have spaces around one.
             let .Number { value: exact } = decode(n.text)? else { fail Invalid {} }
+            if std.text.trim(n.text) != n.text { fail Invalid {} }
             out.push_str(exact.text)
         }
         .List { items } => {
