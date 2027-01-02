@@ -125,6 +125,22 @@ jobs:
           cd "$EXAMPLE"
           cargo fmt --check
 
+  controls:
+    name: portable pipe tests and their controls
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - name: Verify exact candidate
+        run: test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+      - name: Install pinned Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - name: Show that each test fails without its guard
+        run: python3 -I sdk/rust/tests/controls.py "$RUNNER_TEMP"
+
   cargo-path:
     name: existing Cargo consumer, transcripts and identities
     runs-on: ubuntu-26.04

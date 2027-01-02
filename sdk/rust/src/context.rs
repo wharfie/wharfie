@@ -659,7 +659,8 @@ impl Context {
         }
         let candidate = self.encode_outcome(outcome);
         // Encoding a large result and waiting for the host both take time, so
-        // look only afterwards.
+        // look only afterwards. Only a fault in what the host sent comes before
+        // a passed deadline. The activity's own fault doesn't.
         self.wait_for_room()?;
         let frame = match self.interruption() {
             Some(Interruption::Cancelled) => self.encode_outcome(Outcome::Cancelled),
@@ -756,6 +757,13 @@ mod tests {
     fn unix_ms() -> u64 {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         now.as_millis() as u64
+    }
+
+    /// The attempt must be ready for its deadline before that passes.
+    fn sleep_past(deadline: u64) {
+        let left = deadline.checked_sub(unix_ms());
+        let left = left.expect("the deadline passed too soon");
+        thread::sleep(Duration::from_millis(left + 10));
     }
 
     fn finish(ctx: Context) {
@@ -867,6 +875,7 @@ mod tests {
                 (whole, true, false, true, "cancelled"),
                 (nothing, true, false, false, "deadline-exceeded"),
                 (invalid, false, false, false, "protocol-failed"),
+                (invalid, true, false, false, "protocol-failed"),
                 (part, false, false, true, "protocol-failed"),
                 (part, true, false, false, "protocol-failed"),
                 (part, false, true, false, "protocol-failed"),
@@ -885,9 +894,7 @@ mod tests {
                         finish(ctx);
                     });
                     if let Some(deadline) = deadline {
-                        let left = deadline.checked_sub(unix_ms());
-                        let left = left.expect("the deadline passed too soon");
-                        thread::sleep(Duration::from_millis(left + 10));
+                        sleep_past(deadline);
                     }
                     assert_eq!(blocked.sent(), 0);
                     host.write_all(control).unwrap();
@@ -909,6 +916,32 @@ mod tests {
     #[test]
     fn a_waiting_log_is_checked_once_there_is_room() {
         interrupt_a_waiting_frame(true);
+    }
+
+    #[test]
+    fn a_passed_deadline_outranks_the_activitys_own_fault() {
+        let long = "x".repeat(json::MAX_BYTES - 2);
+        for (expired, outcome) in [(false, "protocol-failed"), (true, "deadline-exceeded")] {
+            // What an undeclared activity or a panic gives, and a result that
+            // leaves no room for the rest of its frame.
+            let oversized = Outcome::completed(&long).unwrap();
+            for fault in [Outcome::ProtocolFailed, oversized] {
+                let (mut stdout, output) = wire::pipe();
+                let deadline = expired.then(|| unix_ms() + 1000);
+                let id = invocation(deadline);
+                let controls = wire::Controls::silent();
+                let ctx = Context::new(id, Map::new(), controls, output, false, true);
+                assert!(ctx.log(LogLevel::Info, &long, ()).is_err());
+                assert_eq!(ctx.interruption(), None);
+                if let Some(deadline) = deadline {
+                    sleep_past(deadline);
+                }
+                ctx.finish(fault).unwrap();
+                let mut bytes = Vec::new();
+                stdout.read_to_end(&mut bytes).unwrap();
+                assert_eq!(order(&split_frames(&bytes)), format!("1 {outcome}"));
+            }
+        }
     }
 
     #[test]
