@@ -1,4 +1,4 @@
-# M1 · `capture` completes but `wait` cannot start
+# A completed step whose next timer cannot start
 
 For [#533](https://github.com/wharfie/wharfie/issues/533), apply
 [ADR 0019](../../../docs/architecture/decisions/0019-persisted-linear-workflow-continuations.md#successful-activity-output-and-its-continuation-commit-atomically)
@@ -43,8 +43,20 @@ lists only `FAILED / FAILED / FAILED` for failures, and the
 completed capture enters WAITING. Those schedules omit this ADR 0019
 outcome. The [first proof](../../../docs/architecture/dual-engine-first-proof.md#decisions-for-pr-01-and-local-v1)
 calls for preserving the successful activation. These Blood controls cover
-direct activity settlement into the single M1 timer only. The broader
+an activity settlement or a timer fire that enters a timer. The broader
 `successor-02` decision, including reconciliation, remains open.
+
+## A later timer
+
+The same comparison applies to every timer in a plan. After an earlier
+fire, `timers` keeps that consumed row: the impossible timer was never
+created. An activity completed before the second timer fails exactly as
+above. A timer that fires directly into an impossible one fails at its own
+step:
+
+- One `TIMER_FIRED` event and the timer's output at, for example, `wait/1`.
+- `TIMER_SUCCESSOR_FAILED`, error code `workflow-timer-successor-failed`
+  and `FAILED / FAILED / null`: a timer step has no invocation.
 
 The [private trials](trials.py) exercise due times at the safe limit − 1,
 the limit and the limit + 1. The first two survive replacement and fire at

@@ -76,13 +76,16 @@ priv fn terminal_json(db: Db, app: stage.Stage, name: str, v: View) -> str needs
         return "{\"type\":\"completed\",\"result\":$raw}"
     }
     if v.status == "FAILED" {
-        if v.disposition == "ACTIVITY_SUCCESSOR_FAILED" {
-            // verify_all re-derived the overflow from a successful attempt.
+        let fired = v.disposition == "TIMER_SUCCESSOR_FAILED"
+        if fired || v.disposition == "ACTIVITY_SUCCESSOR_FAILED" {
+            // verify_all re-derived the overflow from a verified completion
+            // or fire.
             // The workflow error names the timer that could not be entered.
             let w = view_workflow(app, name, v)?
             let next = stage.activate(w, v.ordinal.to_u64() + 1) ?? fail corrupt()
             if next.delay_ms == 0 { fail corrupt() }
-            return "{\"type\":\"failed\",\"error\":{\"name\":\"WorkflowError\",\"code\":\"workflow-activity-successor-failed\",\"message\":\"Cannot materialize successor.\",\"details\":{\"stepId\":\"${next.step_id}\"}}}"
+            let cause = if fired { "timer" } else { "activity" }
+            return "{\"type\":\"failed\",\"error\":{\"name\":\"WorkflowError\",\"code\":\"workflow-${cause}-successor-failed\",\"message\":\"Cannot materialize successor.\",\"details\":{\"stepId\":\"${next.step_id}\"}}}"
         }
         let q = query(db, "SELECT attempt,start FROM attempts WHERE run=?1 AND status='FAILED'", [t(run)])?
         defer { let _ = Sql.finish(q) }

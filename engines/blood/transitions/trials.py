@@ -1,5 +1,6 @@
 """Private operation-level Linux controls. Never print rows, frames or tokens."""
 
+from collections import Counter
 from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -19,10 +20,12 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "ledger"))
 from trials import (CONTRACT, DB, ENGINE, PIN, Fixture, await_denial, check_bundle, contents, digest,
                     directory_lock, encode, go, ids, kill, lock, paused, private, result)
-from holds import fault, instrument
+from holds import MAGIC, blocker, fault, instrument, reserved_by, rollback_blocker
 
 S = 1700000000000
 D = S + 2000
+PAUSE = 3000  # the optional second timer
+MAX_SAFE = 2**53 - 1
 LIMIT = 30
 SCHEMA = "blood.m1.3"
 PAGE = 8192
@@ -50,7 +53,7 @@ def sync_parent(path):
 
 
 class Case:
-    def __init__(self, base, variant="handler", engine=ENGINE, path=None, delay=2000, extra_runtime=()):
+    def __init__(self, base, variant="handler", engine=ENGINE, path=None, delay=2000, extra_runtime=(), pause=None):
         self.base = base
         self.root = private(base / "root")
         self.witness = private(base / "witness")
@@ -63,7 +66,10 @@ class Case:
         self.db = self.root / DB
         spec = json.loads((CONTRACT / "descriptor.json").read_bytes())
         spec["engine"] = "blood"
-        spec["contract"]["workflows"]["check"]["steps"][1]["delayMs"] = delay
+        steps = spec["contract"]["workflows"]["check"]["steps"]
+        steps[1]["delayMs"] = delay
+        if pause is not None:
+            steps.insert(pause, dict(id="pause", kind="timer", delayMs=PAUSE))
         source = HERE.parent / "guard/fixtures/control.go" if variant in ("logs", "request") else CONTRACT / "driver/witness.go"
         runtime = [HERE.parent / "ledger/lib", HERE.parent / "guard/lib", HERE / "lib", HERE / "probe",
                    *extra_runtime]
@@ -519,6 +525,44 @@ def mismatches(c):
     assert c.snapshot()["attempts"][0]["settlement"] and (c.witness / "synced").read_bytes() == b"\1"
 
 
+def candidates(c):
+    c.waiting()
+    before = contents(c.root)
+    with c.paused("candidates", D) as resume:
+        # The probe has already submitted each altered candidate at D.
+        assert contents(c.root) == before and c.call("inspect") == "WAITING 4 ACTIVE 2"
+        resume()
+    assert c.call("inspect") == "READY 5 ACTIVE 2"
+    assert c.rows("SELECT scheduled,due,fired FROM timers") == [(S, D, D)]
+
+
+def altered(c):
+    c.ready()
+    assert c.call("altered") == ""
+    assert c.call("inspect") == "UNCERTAIN 4 ACTIVE 2"
+    assert not (c.witness / "init").read_bytes() and not list((c.root / "guard").iterdir())
+    [(start,)] = c.rows("SELECT start FROM attempts")
+    assert json.loads(start)["input"] == dict(path=str(c.path))
+
+
+def draining_owner(c):
+    # The probe first acts with the DRAINING owner it can now observe. Every
+    # other field is valid, including the epoch and the private session.
+    c.ready()
+    with c.paused("draining-settle") as resume:
+        c.call("drain", 2)
+        assert resume() == "WAITING 4"  # then the original ACTIVE ticket
+    c.call("finish")
+    assert c.call("acquire") == "ACTIVE 3"
+    with c.paused("draining-fire", D) as resume:
+        c.call("drain", 3)
+        before = contents(c.root)
+        resume()
+        assert contents(c.root) == before
+    assert c.call("inspect") == "WAITING 4 DRAINING 3"
+    assert c.rows("SELECT fired FROM timers") == [(None,)]
+
+
 def backward(c):
     c.waiting()
     c.call("fire", D + 1)
@@ -662,6 +706,129 @@ def overflow_unverified(c):
     assert run["timer"] is None and not run["outputs"] and json.loads(c.call("output"))["terminal"] is None
 
 
+def second_timer(c, direct):
+    # Another timer follows the first fire at once, or only after verify.
+    due = D + PAUSE
+    head = 5 if direct else 8
+    c.waiting()
+    [first] = c.rows("SELECT * FROM timers")
+    c.write("B")
+    with c.paused("eligible", due) as late:
+        c.call("fire", D)
+        if not direct:
+            assert c.call("run", D) == "WAITING 8"
+        # Both timers are due at the late caller's sample, and its session
+        # is current. Its candidate still names the first.
+        before = contents(c.root)
+        late("STALE_EPOCH")
+        assert contents(c.root) == before
+    [second] = c.rows("SELECT * FROM timers")
+    assert second[0] == first[0] and not {*second[1:3]} & {*first[1:3]} and second[3:] == (D, due, None)
+    assert c.call("work") == f"TIMER {head} {due}"
+    c.refused("fire", due - 1)
+    run = c.snapshot()
+    assert run["timer"] == dict(timerId=second[2], scheduledAtUnixMs=D, dueAtUnixMs=due, firedAtUnixMs=None)
+    assert run["events"][-1]["body"].get("timer") == (None if direct else run["timer"])
+    # The replaced row stays in the sealed fire and its output.
+    waited = dict(scheduledAt=S, dueAt=D, firedAt=D)
+    [fired] = [event for event in run["events"] if event["type"] == "TIMER_FIRED"]
+    assert fired["body"] == dict(timerId=first[2], value=waited) and run["outputs"][1]["value"] == waited
+    damage(c, [
+        ("first-timer", "UPDATE timers SET continuation=?,timer=?,scheduled=?,due=?,fired=?", (*first[1:5], D)),
+        ("second-consumed", "UPDATE timers SET fired=due", ()),
+        ("missing-second", "DELETE FROM timers", ()),
+    ])
+
+    assert c.call("replace", due - 1) == "ACTIVE 3"
+    assert c.admit() == "true WAITING" and c.snapshot() == run
+    assert c.call("work") == f"TIMER {head} {due}"
+    c.call("fire", due)
+    if direct:
+        assert c.call("run", due) == "COMPLETED 9"
+    assert c.call("inspect") == "COMPLETED 9 ACTIVE 3" and c.call("work") == "EMPTY 0 -1"
+    c.call("drain", 3)
+    c.call("finish")
+    assert c.admit() == "true COMPLETED" and c.call("inspect") == "COMPLETED 9 IDLE 3"
+    done = c.snapshot()
+    kinds = ["ADMITTED", "CLAIMED", "STARTED", "COMPLETED", "TIMER_FIRED", "CLAIMED", "STARTED", "COMPLETED"]
+    kinds.insert(head, "TIMER_FIRED")
+    assert [event["type"] for event in done["events"]] == kinds and done["events"][:head] == run["events"]
+    assert done["timer"] == dict(run["timer"], firedAtUnixMs=due)
+    original, current = [dict(path=str(c.path), bytes=6, sha256=FILES[name]["sha256"]) for name in ("A", "B")]
+    outputs = [("capture", original), ("wait", waited),
+               ("verify", dict(original=original, current=current, stable=False))]
+    outputs.insert(2 if direct else 3, ("pause", dict(scheduledAt=D, dueAt=due, firedAt=due)))
+    assert done["outputs"] == [dict(stepId=step, stepIndex=i, value=value)
+                               for i, (step, value) in enumerate(outputs)]
+    assert json.loads(c.call("output"))["terminal"] == dict(type="completed", result=outputs[-1][1])
+
+
+def second_commit(c, direct, trial):
+    due = D + PAUSE
+    c.waiting()
+    c.call("fire", D)
+    if not direct:
+        assert c.call("run", D) == "WAITING 8"
+    before = c.db.read_bytes()
+    with fault(c, c.root, trial, "fire", arg=due) as (p, expect):
+        if trial == "lost-pause":
+            expect(b"L")
+            assert c.call("replace", due) == "ACTIVE 3"
+            if direct:
+                assert c.call("run", due) == "COMPLETED 9"
+            checked(trial, p, *p.communicate(b"G", timeout=LIMIT))
+        else:
+            expect(b"V")
+            assert c.db.read_bytes() == before
+            c.call("fire", due)
+            checked(trial, p, *p.communicate(b"G", timeout=LIMIT), "IO")
+        expect(b"SIA")
+    assert c.rows("SELECT count(*) FROM events WHERE kind='TIMER_FIRED'") == [(2,)]
+    assert c.rows("SELECT scheduled,due,fired FROM timers") == [(D, due, due)]
+
+
+def second_overflow(c, direct, delta):
+    # The second due time is MAX_SAFE + delta. Its predecessor finished
+    # either way: keep that result, and the first timer's consumed row.
+    observed = MAX_SAFE - PAUSE + delta
+    head = 5 if direct else 8
+    c.ready()
+    assert c.call("run", observed - 2000) == "WAITING 4"
+    c.write("B")
+    c.call("fire", observed)
+    if not direct:
+        assert c.call("run", observed) == ("FAILED 8" if delta else "WAITING 8")
+    if not delta:
+        assert c.call("work") == f"TIMER {head} {MAX_SAFE}"
+        c.call("fire", MAX_SAFE)
+        if direct:
+            assert c.call("run", MAX_SAFE) == "COMPLETED 9"
+        assert c.call("inspect") == "COMPLETED 9 ACTIVE 2"
+        return
+    assert c.call("inspect") == f"FAILED {head} ACTIVE 2" and c.call("work") == "EMPTY 0 -1"
+    c.refused("fire", MAX_SAFE)
+    step, index, cause, invocation = ("wait", 1, "timer", None) if direct else ("verify", 2, "activity", "COMPLETED")
+    run = c.snapshot()
+    assert run["cursor"]["disposition"] == cause.upper() + "_SUCCESSOR_FAILED"
+    assert run["cursor"]["current"] == dict(stepId=step, stepIndex=index, status="FAILED", runStatus="FAILED",
+                                            invocationStatus=invocation)
+    assert run["events"][-1]["type"] == ("TIMER_FIRED" if direct else "COMPLETED")
+    assert [output["stepId"] for output in run["outputs"]] == ["capture", "wait", "verify"][:index + 1]
+    assert run["outputs"][1]["value"] == dict(scheduledAt=observed - 2000, dueAt=observed, firedAt=observed)
+    assert run["timer"]["timerId"] == run["events"][4]["body"]["timerId"] and run["timer"]["firedAtUnixMs"] == observed
+    output = c.call("output")
+    assert json.loads(output)["terminal"] == dict(type="failed", error=dict(
+        name="WorkflowError", code=f"workflow-{cause}-successor-failed",
+        message="Cannot materialize successor.", details=dict(stepId="pause")))
+    other = "ACTIVITY" if direct else "TIMER"
+    damage(c, [("wrong-cause", "UPDATE cursors SET disposition=?", (other + "_SUCCESSOR_FAILED",))])
+    assert c.call("replace", S) == "ACTIVE 3"
+    c.call("drain", 3)
+    c.call("finish")
+    assert c.admit() == "true FAILED" and c.call("inspect") == f"FAILED {head} IDLE 3"
+    assert c.snapshot() == run and c.call("output") == output
+
+
 def drain(c):
     c.ready()
     with c.paused("prepared") as resume:
@@ -770,6 +937,11 @@ def spool(c):
         resume("IO")
         assert contents(c.root) == hot
     assert c.call("inspect") == "READY 1 ACTIVE 2" and c.db.read_bytes() == original[DB][-1]
+    for errno in ("ENOSPC", "EIO"):
+        before = contents(c.root)
+        calls = profile_trace(c, "spool", error="IO", inject=f"mkdirat:error={errno}:when=1")
+        assert any(s.startswith("mkdirat(") and '"guard"' in s and f"= -1 {errno} " in s for s in calls)
+        assert not guard.exists() and contents(c.root) == before
     for existing in (False, True):
         assert guard.exists() == existing
         before = contents(c.root)
@@ -928,23 +1100,42 @@ def interrupted(c, mode, damage):
     assert not journal.exists() and c.rows("SELECT name FROM receipts") == [("check",)]
 
 
-def rollback_records(raw, prior):
-    # Independently locate the synced 8192-byte before-images. The spill
-    # must put both identity pages beyond the first segment.
-    header, records = 0, {}
-    while raw[header:header + 8] == bytes.fromhex("d9d505f920a163d7"):
+def synced(raw, prior):
+    # Independently locate the 8192-byte before-images under every synced
+    # header: its offset, its seed and where each page's record starts.
+    header, segments = 0, []
+    while raw[header:header + 8] == MAGIC:
         count, seed, original, sector, page = struct.unpack_from(">5I", raw, header + 8)
         assert page == PAGE and original * page == len(prior) and sector in (512, 4096)
-        at = header + sector
+        at, pages = header + sector, {}
         for _ in range(count):
             number, data, checksum = RECORD.unpack_from(raw, at)
-            assert number not in records and data == prior[(number - 1) * page:number * page]
+            assert number not in pages and data == prior[(number - 1) * page:number * page]
             assert checksum == (seed + sum(data[page - 200:0:-200])) % (1 << 32)
-            records[number] = (header, at, seed)
+            pages[number] = at
             at += RECORD.size
+        segments.append((header, seed, pages))
         header = (at + sector - 1) // sector * sector
+    return segments
+
+
+def rollback_records(raw, prior):
+    # The spill must put both identity pages beyond the first segment.
+    segments = synced(raw, prior)
+    records = {number: (header, at, seed) for header, seed, pages in segments for number, at in pages.items()}
+    assert len(records) == sum(len(pages) for *_, pages in segments)
     assert records[1][0] > 0 and records[2][0] > 0
     return records
+
+
+def refused_journal(c, end=""):
+    # Before mapping a request and without a recovery-capable open.
+    dirty = contents(c.root)
+    for mode, arg in (("inspect", S), ("admit", "{"), ("admit", encode(dict(path=str(c.path))))):
+        calls = no_mutation(c, profile_trace(c, mode, arg, error="WRONG_STORE"))
+        assert not any("O_RDWR" in s for s in calls)
+        assert any(s.startswith("pread64(") and f"<{c.db}-journal>" in s and s.endswith(end) for s in calls)
+        assert contents(c.root) == dirty
 
 
 def rollback_identity(c, damage):
@@ -1001,15 +1192,211 @@ def rollback_identity(c, damage):
         for resume in (read, fire):
             resume("WRONG_STORE")
             assert contents(c.root) == dirty
-        for mode, arg in (("inspect", S), ("admit", "{"), ("admit", encode(dict(path=str(c.path))))):
-            calls = no_mutation(c, profile_trace(c, mode, arg, error="WRONG_STORE"))
-            assert not any("O_RDWR" in s for s in calls)
-            end = f"{RECORD.size}, {at}) = {RECORD.size}"
-            assert any(s.startswith("pread64(") and f"<{journal}>" in s and s.endswith(end) for s in calls)
-            assert contents(c.root) == dirty
+        refused_journal(c, f"{RECORD.size}, {at}) = {RECORD.size}")
     journal.write_bytes(hot)  # repair only the injected difference
     assert c.call("inspect") == "WAITING 4 ACTIVE 2"
     assert not journal.exists() and c.db.read_bytes() == original and contents(c.witness) == witness
+
+
+# Stock SQLite in another process. Flush dirty pages under a synced header
+# where asked, and never commit.
+WRITER = """
+import ctypes, sys
+sqlite, db = ctypes.CDLL("libsqlite3.so.0"), ctypes.c_void_p()
+assert not sqlite.sqlite3_open(sys.argv[1].encode(), ctypes.byref(db))
+for sql in ("PRAGMA synchronous=FULL", "BEGIN IMMEDIATE", *sys.argv[2:]):
+    assert not (sqlite.sqlite3_db_cacheflush(db) if sql == "FLUSH" else
+                sqlite.sqlite3_exec(db, sql.encode(), None, None, None)), sql
+print("ready", flush=True)
+sys.stdin.read()
+"""
+FREEZE = "UPDATE authority SET state='FROZEN'"
+STOP = "UPDATE cursors SET status='STOPPED'"
+
+
+def die_writing(c, *statements):
+    p = subprocess.Popen([sys.executable, "-I", "-c", WRITER, c.db, *statements],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        assert select.select([p.stdout], [], [], LIMIT)[0] and p.stdout.readline() == b"ready\n"
+    finally:
+        p.kill()
+        p.communicate(timeout=LIMIT)
+    return Path(f"{c.db}-journal").read_bytes()
+
+
+def stock_recovery(c, label):
+    # What SQLite alone would make of this journal, on a disposable copy.
+    copy = shutil.copytree(c.root, c.base / label)
+    with closing(sqlite3.connect(copy / DB)) as db:
+        db.execute("SELECT count(*) FROM authority").fetchone()
+    return (copy / DB).read_bytes()
+
+
+def recovered(c, original):
+    assert c.call("inspect") == "WAITING 4 ACTIVE 2"
+    assert c.db.read_bytes() == original and not Path(f"{c.db}-journal").exists()
+
+
+def damaged_header(c, second):
+    # Every other header is unsynced and the identity pages still match. Only
+    # main pages that differ from their records contradict the zeroed bytes.
+    c.waiting()
+    original, journal = c.db.read_bytes(), Path(f"{c.db}-journal")
+    if second:
+        hot = die_writing(c, FREEZE, "FLUSH", STOP, "FLUSH")
+    else:
+        with c.stopped("spill", S) as p:
+            kill(p)  # Blood's own writer, during an admission
+        hot = journal.read_bytes()
+    segments = synced(hot, original)
+    assert len(segments) == 1 + second and all(pages for *_, pages in segments)
+    main = c.db.read_bytes()
+    assert len(main) == len(original) and main[:2 * PAGE] == original[:2 * PAGE]
+    at, _, pages = segments[-1]
+    assert any(main[(n - 1) * PAGE:n * PAGE] != original[(n - 1) * PAGE:n * PAGE] for n in pages)
+    journal.write_bytes(hot[:at] + bytes(12) + hot[at + 12:])
+    assert stock_recovery(c, "damaged") != original
+    refused_journal(c)
+    journal.write_bytes(hot)
+    recovered(c, original)
+
+
+def later_header(c):
+    # The first record's page was restored in main before the writer died.
+    # Only a later synced header shows that an earlier one was damaged.
+    c.waiting()
+    original, journal = c.db.read_bytes(), Path(f"{c.db}-journal")
+    hot = die_writing(c, "UPDATE binding SET schema_id='blood.m1.X'", "FLUSH",
+                      f"UPDATE binding SET schema_id='{SCHEMA}'", FREEZE, "FLUSH", STOP, "FLUSH")
+    first, second, third = synced(hot, original)
+    assert [*first[2]] == [2] and len(second[2]) == len(third[2]) == 1
+    main = c.db.read_bytes()
+    assert main[:2 * PAGE] == original[:2 * PAGE] and main != original
+    for label, at, damaged in (("first", 0, bytes(12)), ("second", second[0], b"x" * 28)):
+        journal.write_bytes(hot[:at] + damaged + hot[at + len(damaged):])
+        assert stock_recovery(c, label) != original
+        refused_journal(c)
+    journal.write_bytes(hot)
+    recovered(c, original)
+
+
+def reused_journal(c):
+    c.waiting()
+    journal = Path(f"{c.db}-journal")
+    stale = die_writing(c, FREEZE, STOP)
+    sector = int.from_bytes(stale[20:24], "big")
+    assert stale[:12] == bytes(12) and len(stale) == sector + 2 * RECORD.size
+    with fault(c, c.root, "reuse-trailer", "inspect", arg=S) as (p, expect):
+        expect(b"E")  # header, reservation and size taken, no record read
+        # Stand in for the next writer between its first two record writes:
+        # a new header seed and page number over the old data and checksum.
+        with journal.open("r+b") as raw:
+            raw.seek(12)
+            raw.write(bytes([stale[12] ^ 1]))
+            raw.seek(sector)
+            raw.write((1).to_bytes(4, "big"))
+        image = contents(c.root)
+        assert checked("inspect", p, *p.communicate(b"G", timeout=LIMIT)) == "WAITING 4 ACTIVE 2"
+        assert contents(c.root) == image
+
+
+def live_trailer(c):
+    # A reserved writer moves the end of its journal, where page data can
+    # hold the last eight bytes of a super-journal. Nobody reads it then.
+    c.waiting()
+    original, journal = c.db.read_bytes(), Path(f"{c.db}-journal")
+
+    def sign(raw):
+        journal.write_bytes(raw[:-8] + MAGIC)
+
+    with blocker(c.root, dirty=True) as owner:
+        raw = journal.read_bytes()
+        assert raw[:12] == bytes(12) and len(raw) > PAGE
+        sign(raw)
+        image = contents(c.root)
+        assert c.call("inspect") == "WAITING 4 ACTIVE 2"
+        assert contents(c.root) == image and reserved_by(c.root) == owner.pid
+        journal.write_bytes(raw)
+        rollback_blocker(c.root, owner)
+    recovered(c, original)
+    # With no reservation the same bytes name another database's commit.
+    raw = die_writing(c, FREEZE)
+    sign(raw)
+    refused_journal(c)
+    journal.write_bytes(raw)
+    image = contents(c.root)
+    assert c.call("inspect") == "WAITING 4 ACTIVE 2" and contents(c.root) == image
+
+
+def binary_journal(c):
+    # A verified transcript is framed UTF-8 JSON and cannot contain the
+    # journal magic. Put it in unallocated bytes of the transcript's own
+    # page. No row changes, but a before-image of that page carries it.
+    c.waiting()
+    journal = Path(f"{c.db}-journal")
+    [(page,)] = c.rows("SELECT rootpage FROM sqlite_schema WHERE name='settlements'")
+    start = (page - 1) * PAGE
+    raw = c.db.read_bytes()
+    cells, content = struct.unpack_from(">2H", raw, start + 3)
+    # As the third record, its first copy starts on a sector boundary.
+    aligned, inside = 4092 - 2 * 8, 4200
+    assert raw[start] == 13 and cells == 1 and 8 + 2 * cells <= aligned and inside + 8 <= content
+    with c.db.open("r+b") as db:
+        for offset in (aligned, inside):
+            db.seek(start + offset)
+            db.write(MAGIC)
+    original = c.db.read_bytes()
+    run = c.snapshot()
+
+    def accepted():
+        image = contents(c.root)
+        assert c.call("inspect") == "WAITING 4 ACTIVE 2" and contents(c.root) == image
+        assert c.snapshot() == run
+
+    accepted()
+    longest = die_writing(c, FREEZE, STOP, "UPDATE settlements SET raw_digest=substr(raw_digest,2)||'x'")
+    sector = int.from_bytes(longest[20:24], "big")
+    record = sector + 2 * RECORD.size
+    boundary = record + 4 + aligned
+    assert longest[:12] == bytes(12) and int.from_bytes(longest[record:record + 4], "big") == page
+    assert longest.count(MAGIC) == 2 and longest.index(MAGIC) == boundary and not boundary % sector
+    accepted()  # complete unsynced records, equal to main
+    # Two more writers reuse the same file and die after one record. Both
+    # copies of the magic are now in the stale tail that the scan crosses.
+    reused = die_writing(c, FREEZE)
+    assert len(reused) == len(longest) and reused[:12] == bytes(12) and reused[12:16] != longest[12:16]
+    assert reused[record:] == longest[record:]
+    accepted()
+    hot = die_writing(c, FREEZE, "FLUSH")
+    [(_, _, pages)] = synced(hot, original)
+    assert len(pages) == 1 and hot[record:] == longest[record:] and c.db.read_bytes() != original
+    journal.write_bytes(bytes(12) + hot[12:])
+    refused_journal(c)
+    journal.write_bytes(hot)
+    recovered(c, original)
+    assert c.snapshot() == run
+
+
+def entry_sources():
+    # Entry empties SQLite's page cache before each transaction. Without that
+    # a journal can hold a freed page which never matched main, and its proof
+    # would refuse a valid store. Nothing at run time checks this.
+    begins, bare = Counter(), set()
+    for path in [*(HERE.parent / "ledger/lib").glob("*.blood"), *HERE.rglob("*.blood")]:
+        code = re.sub(r"//[^\n]*", "", path.read_text())
+        name = str(path.relative_to(HERE.parent))
+        begins[name] += len(re.findall(r"\b(?:BEGIN|SAVEPOINT)\b|\benter\(", code))
+        if path.is_relative_to(HERE):
+            for function in re.split(r"^(?=(?:pub |priv )?fn )", code, flags=re.M)[1:]:
+                use, entry = function.find("store.db"), re.search(r"\bbegin_(?:read|write)\(store\b", function)
+                if use >= 0 and (not entry or use < entry.start()):
+                    bare.add(re.search(r"fn (\w+)", function)[1])
+    assert +begins == {"ledger/lib/entry.blood": 5, "ledger/lib/root.blood": 1, "ledger/lib/schema.blood": 1,
+                       "ledger/lib/transactions.blood": 1}, +begins
+    # commit_event continues its caller's transaction. spool first checks the
+    # idle connection, including a PRAGMA that reads no page.
+    assert bare == {"commit_event", "spool"}, bare
 
 
 def permission(c):
@@ -1513,13 +1900,14 @@ def drain_race(c, mode, lost):
 def damage(c, changes):
     # Each mutation has its own quiescent private DB copy. Never open the
     # original through a writable Python connection or consult guard scratch.
-    for name, sql, args in changes:
+    for name, sql, args, *more in changes:
         root = private(c.base / name)
         db = root / DB
         shutil.copyfile(c.db, db)
         db.chmod(0o600)
         with closing(sqlite3.connect(db)) as conn:
-            assert conn.execute(sql, args).rowcount == 1, name
+            for statement, values in [(sql, args), *more]:
+                assert conn.execute(statement, values).rowcount == 1, name
             conn.commit()
         image = db.read_bytes()
         assert image != c.db.read_bytes(), name
@@ -1529,6 +1917,8 @@ def damage(c, changes):
             for mode in ("show", "output", "replace"):
                 c.call(mode, error="INTEGRITY")
             assert db.read_bytes() == image and list(root.iterdir()) == [db], name
+        except AssertionError as error:
+            raise AssertionError(name, *error.args) from error
         finally:
             c.env["WHARFIE_DATA_ROOT"] = str(c.root)
 
@@ -1557,7 +1947,19 @@ def corruption(c):
     # Even when the attacker's changed blob agrees with the updated digest
     # columns, the terminal must still match both the sealed event and output.
     forged = (damaged, digest(damaged), digest(changed), digest(b"[" + changed + b"]"))
-    damage(c, start_damage(c) + [
+    # Change the exit facts in the evidence and its projection together. The
+    # two agree, so only verifying the facts themselves can refuse them.
+    unproved = [(f"unproved-{fact}", "UPDATE settlements SET exit=? WHERE rowid=1",
+                 (encode(dict(json.loads(exit_info), **{fact: False})),),
+                 ("UPDATE attempts SET settlement=? WHERE rowid=1",
+                  (encode(dict(json.loads(projected[0][0]), **{fact: False})),)))
+                for fact in ("stdoutEnded", "groupExited", "reporterStopped")]
+    # A copied fence would also fail the store-wide count of distinct fences.
+    fence = digest(b"extra")
+    fresh = (fence, digest(fence.encode()))
+    attempt = "attempt,generation,epoch,?,?,status,start,start_digest,settlement FROM attempts WHERE rowid=1"
+    settlement = "transcript,exit,start_digest,frames_digest,terminal_digest,raw_digest FROM settlements WHERE rowid=1"
+    damage(c, start_damage(c) + unproved + [
         ("missing-output", "DELETE FROM outputs WHERE ordinal=0", ()),
         ("changed-output", "UPDATE outputs SET value='null',digest=? WHERE ordinal=0", (digest(b"null"),)),
         ("missing-protocol", "UPDATE settlements SET transcript=? WHERE rowid=1", (raw[:end],)),
@@ -1579,9 +1981,15 @@ def corruption(c):
         ("consumed-fire", "UPDATE timers SET fired=NULL", ()),
         ("missing-timer", "DELETE FROM timers", ()),
         ("reordered", "UPDATE events SET rowid=12 WHERE seq=2", ()),
+        # No body or projection repeats a start's time. Only the seal binds it.
+        ("changed-start-time", "UPDATE events SET observed=observed+1 WHERE seq=7", ()),
         ("wrong-ordinal", "UPDATE events SET txn=txn-1 WHERE seq=6", ()),
         ("wrong-fence", "UPDATE attempts SET fence=fence_digest WHERE rowid=2", ()),
-        ("orphan-attempt", "INSERT INTO attempts SELECT run,'orphan',attempt,generation,epoch,fence,fence_digest,status,start,start_digest,settlement FROM attempts WHERE rowid=1", ()),
+        ("extra-attempt", "INSERT INTO attempts SELECT run,'extra'," + attempt, fresh),
+        ("orphan-attempt", "INSERT INTO attempts SELECT 'orphan',invocation," + attempt, fresh),
+        ("extra-settlement", "INSERT INTO settlements SELECT run,'extra'," + settlement, ()),
+        ("orphan-settlement", "INSERT INTO settlements SELECT 'orphan',attempt," + settlement, ()),
+        ("orphan-timer", "INSERT INTO timers SELECT 'orphan',continuation,timer,scheduled,due,fired FROM timers", ()),
         ("orphan-output", "INSERT INTO outputs SELECT 'orphan',step,ordinal,value,digest FROM outputs WHERE ordinal=0", ()),
         ("extra-work", "INSERT INTO work SELECT run,app,revision,1,'x','ACTIVITY','y',NULL FROM runs", ()),
         ("old-session", "UPDATE receipts SET session=(SELECT session FROM authority)", ()),
@@ -1675,14 +2083,16 @@ def withhold(c):
     assert run["events"][-1]["type"] == "ABANDONED" and run["events"][-1]["body"]["started"]
 
 
-def exercise(name, test, *args, variant="handler", engine=ENGINE):
+def exercise(name, test, *args, variant="handler", engine=ENGINE, pause=None):
     with TemporaryDirectory() as root:
-        test(Case(Path(root), variant, engine), *args)
+        test(Case(Path(root), variant, engine, pause=pause), *args)
     print("passed:", name)
 
 
 if __name__ == "__main__":
     check_bundle()
+    entry_sources()
+    print("passed: every transaction source uses the checked entry")
     exercise("replay and consumed timer", success)
     exercise("published READY without admission or authority", published)
     exercise("worker, drain and release refusals with unchanged store", authority_refusals)
@@ -1694,8 +2104,11 @@ if __name__ == "__main__":
     exercise("death before start", recovery)
     for mode in ("started", "reported"):
         exercise(f"drain and replace at {mode}", replaced, mode)
-    exercise("eight stale comparisons then exact settlement", stale)
+    exercise("nine stale comparisons then exact settlement", stale)
     exercise("seven inconsistent reports then exact settlement", mismatches)
+    exercise("six altered timer candidates then one exact fire", candidates)
+    exercise("altered start refused at release without delivery", altered)
+    exercise("draining owner refused for the slot and a due timer", draining_owner)
     exercise("backward STARTED sample after late fire", backward)
     for delta in (-1, 0):
         exercise(f"timer due at MAX_SAFE{delta:+d} survives takeover and fires", overflow_boundary, delta)
@@ -1703,6 +2116,12 @@ if __name__ == "__main__":
         exercise(f"timer overflow retains verified capture ({mode})", overflow, mode)
     exercise("unconfirmed capture stays uncertain at timer overflow", overflow_unverified,
              engine=ENGINE.with_name("observer"))
+    for direct in (True, False):
+        plan = dict(pause=2 if direct else 3)
+        order = "after the first fire" if direct else "after verify"
+        exercise(f"second timer {order}: stale first fire, takeover, completion and drain", second_timer, direct, **plan)
+        for delta in (0, 1):
+            exercise(f"second timer {order} due at MAX_SAFE{delta:+d}", second_overflow, direct, delta, **plan)
     exercise("drain at preparation, claim and eligibility; lost drain receipt", drain)
     exercise("no repeat permission for another prepared guard", duplicate)
     exercise("no permission on reopen with the original ticket and guard", reopened)
@@ -1756,6 +2175,11 @@ if __name__ == "__main__":
                 exercise(f"ambiguous {mode} COMMIT: {outcome}", worker_commit, mode, outcome, engine=wrapped)
         for trial in ("lost-pause", "lost-read-error", "blind-veto", "veto-lost", "late-drain", "lost-claim"):
             exercise("ambiguous commit: " + trial, commit_race, trial, engine=wrapped)
+        for direct in (True, False):
+            for trial in ("lost-pause", "blind-veto"):
+                order = "after the first fire" if direct else "after verify"
+                exercise(f"ambiguous second fire {order}: {trial}", second_commit, direct, trial,
+                         engine=wrapped, pause=2 if direct else 3)
         for mode in ("drain", "finish"):
             for lost in (True, False):
                 outcome = "lost reply" if lost else "hidden rollback"
@@ -1763,6 +2187,12 @@ if __name__ == "__main__":
         for change in ("version", "binding", "checksum", "count"):
             exercise(f"8192-byte page rollback: refuse {change} then recover original", rollback_identity,
                      change, engine=wrapped)
+        exercise("8192-byte cold journal reused during its check", reused_journal, engine=wrapped)
+    for second in (False, True):
+        exercise(f"8192-byte {'second' if second else 'first'} synced header zeroed", damaged_header, second)
+    exercise("8192-byte damaged header above a page restored in main", later_header)
+    exercise("8192-byte journal trailer with and without its live writer", live_trailer)
+    exercise("8192-byte page data holding the journal magic", binary_journal)
     exercise("m1.3 initial layout and admission counts", layout)
     for version in (2, 3):
         with TemporaryDirectory() as directory:

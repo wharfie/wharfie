@@ -20,7 +20,7 @@ Allow FFI on each dependency edge to `stage`, `guard` and `ledger`.
 The execution build omits the standalone worker's `ready`, `acquire`, `draining`
 and `release` operations. There is no runtime choice of layout.
 
-The [#526 ledger](https://github.com/wharfie/wharfie/commit/32f1a34b11da6c66d16226e292e273bf92865f2f)
+The [#526 ledger](https://github.com/wharfie/wharfie/commit/4a5537e72f22e71ba5e2721b0e861bb930d80668)
 includes `entry.blood` and `journal.blood`. The current stage is `66e0001f`.
 Both manifests allow the SQLite VFS and process-slot symbols. Use the
 execution manifest for all three consumers below. The guard library
@@ -158,7 +158,7 @@ Every read and decision checks the catalog, SQLite integrity, authority
 history and the entire store. [The fold](lib/sequence.blood) re-derives
 activations, IDs and selected inputs from the authenticated plan and
 verified earlier results. [Physical checks](lib/check.blood) compare every
-row, including the original timer after consumption and the stored
+row, including the latest timer after consumption and the stored
 disposition. Orphans, extra or missing rows and reordered events fail
 closed. [Evidence verification](lib/evidence.blood) replays the actual
 framed BLOB, checks EOF, reporter, group and leader exit, and rehashes
@@ -232,8 +232,13 @@ component records, including original prefixes and whitespace.
 `stdoutEnded`, `reporterStopped` and `groupExited`. Missing start or exit
 probes set the field to SQL NULL. Missing protocol keeps only the framed
 start. An orphan attempt is physically representable; duplicate receipt
-keys are constrained. The case has one retained timer per run, one
-in-flight slot per store and no holds. See the [adapter recipes](https://github.com/wharfie/wharfie/issues/491#issuecomment-8287478972).
+keys are constrained. The store holds one in-flight slot and no holds.
+`timers` has one row per run: the **latest** timer activated. A plan can
+have more. A wait after an activity replaces the consumed row. A wait
+directly after a fire consumes one timer and writes the next in the same
+statement, which must match the exact unfired row. Each earlier timer stays
+in its sealed `TIMER_FIRED` event and its output. Observation 1 exports
+that one row as `timer`. See the [adapter recipes](https://github.com/wharfie/wharfie/issues/491#issuecomment-8287478972).
 
 ## Hosted controls
 
@@ -266,8 +271,19 @@ bytes before settling the incomplete reports as started abandonments.
 Other controls vary each reported digest, terminal, exit and transcript,
 move the start clock behind a late fire, and check [overflow](OVERFLOW.md)
 on both sides of the largest representable due time. A verified capture
-survives an impossible successor. The [profile controls](PROFILES.md)
-also exercise writable opens, journal damage and read-only spool refusal.
+survives an impossible successor. Two longer plans add a second timer,
+directly after the first fire and after `verify`. Each rejects a retained
+candidate for the first timer once the second is active, survives takeover,
+completes and drains. A lost second COMMIT needs its exact event. The
+[profile controls](PROFILES.md) also exercise writable opens, journal
+damage and read-only spool refusal.
+
+Altered calls isolate one check each: a single field of a polled timer
+candidate, the start on a ticket at release and at settlement, or a caller
+that presents the DRAINING owner. Damaged databases add an extra or orphan
+row to `attempts` and `settlements`, an orphan to `timers`, move only the
+STARTED time, or change an exit fact together with its projection. The
+primary key already excludes a second `timers` row for one run.
 
 The two profiles use the same app and revision for the cross-read controls.
 Each publishes and admits into its own root, then spills a second admission

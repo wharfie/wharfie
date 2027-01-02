@@ -55,7 +55,15 @@ pub fn spool(store: Store, app: stage.Stage, token: Owner) -> str needs { Os, Sq
     let created = guard.Os.mkdir(dir, "guard\u{0}", 448) == 0
     let _ = guard.Os.umask(mask)
     let child = Os.open(dir, "guard\u{0}", DIRECTORY, 0, NO_LINKS)
-    if child < 0 { fail open_error(child) }
+    if child < 0 {
+        // A missing child after a refused mkdirat is a storage failure,
+        // unless the selected root itself has gone.
+        if child == -2 && !created {
+            same_store(store)?
+            fail io()
+        }
+        fail open_error(child)
+    }
     defer { let _ = Os.close(child) }
     let _ = identity(child)?
     if created && Os.fsync(dir) != 0 { fail io() }

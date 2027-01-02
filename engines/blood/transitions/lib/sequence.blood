@@ -110,15 +110,16 @@ priv fn advance(mut s: Track, value: codec.Value, now: i64) fails { Error } {
     }
     let next = stage.activate(s.workflow, ordinal) ?? fail corrupt()
     if next.delay_ms > 0 {
-        // Observation 1 retains one timer, including after consumption.
-        if s.timer.id != "" { fail corrupt() }
+        // Observation 1 holds the run's latest timer, even once consumed.
+        // Earlier ones remain in their sealed events and outputs.
+        if s.timer.id != "" && s.timer.fired < 0 { fail corrupt() }
         let delay = next.delay_ms.to_i64()
         if delay > MAX_SAFE - now {
-            // ADR 0019: keep the verified completion and its cursor. On
-            // replay now is the sealed COMPLETED observation again.
+            // ADR 0019: keep the verified completion or fire and its cursor.
+            // On replay now is that same event's sealed observation again.
             s.status = "FAILED"
             s.run_status = "FAILED"
-            s.disposition = "ACTIVITY_SUCCESSOR_FAILED"
+            s.disposition = if s.active.delay_ms > 0 { "TIMER_SUCCESSOR_FAILED" } else { "ACTIVITY_SUCCESSOR_FAILED" }
             return
         }
         s.timer = Timer {

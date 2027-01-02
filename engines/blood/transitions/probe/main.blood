@@ -78,7 +78,7 @@ priv fn handoff(root: str, app: stage.Stage, raw: str) needs { ledger.Os, ledger
 }
 
 priv fn stale(store: ledger.Store, app: stage.Stage, ticket: ledger.Ticket, report: guard.Report, now: i64) needs { ledger.Os, ledger.Sql } fails { ledger.Error } {
-    for i in 0..8 {
+    for i in 0..9 {
         let copy = ticket.clone()
         match i {
             0 => { copy.attempt_id = "wla_${ticket.head.invocation_id[4..47]}" }
@@ -88,7 +88,8 @@ priv fn stale(store: ledger.Store, app: stage.Stage, ticket: ledger.Ticket, repo
             4 => { copy.owner.epoch -= 1 }
             5 => { copy.owner.session = codec.sha256_hex(ticket.owner.session) }
             6 => { copy.head.continuation_id = ticket.head.invocation_id.clone() }
-            _ => { copy.head.invocation_id = ticket.head.continuation_id.clone() }
+            7 => { copy.head.invocation_id = ticket.head.continuation_id.clone() }
+            _ => { copy.start = codec.Value.Null }
         }
         try {
             let _ = ledger.settle(store, app, copy, report, now)?
@@ -132,6 +133,70 @@ priv fn mismatches(store: ledger.Store, app: stage.Stage, ticket: ledger.Ticket,
         } catch {
             e => { if e.code != "INTEGRITY" { fail e } }
         }
+    }
+}
+
+// Each field came from a read-only poll. Refuse every one changed alone
+// under the writer, leaving the exact candidate for a single fire.
+priv fn candidates(store: ledger.Store, app: stage.Stage, token: ledger.Owner, work: ledger.Work, now: i64) needs { ledger.Os, ledger.Sql } fails { ledger.Error } {
+    for i in 0..6 {
+        let copy = work.clone()
+        match i {
+            0 => { copy.kind = "ACTIVITY" }
+            1 => { copy.head.sequence -= 1 }
+            2 => { copy.head.continuation_id = work.target_id.clone() }
+            3 => { copy.head.invocation_id = work.target_id.clone() }
+            4 => { copy.target_id = work.head.continuation_id.clone() }
+            _ => { copy.due -= 1 }
+        }
+        refused_fire(store, app, token, copy, now)?
+    }
+}
+
+priv fn refused_fire(store: ledger.Store, app: stage.Stage, token: ledger.Owner, work: ledger.Work, now: i64) needs { ledger.Os, ledger.Sql } fails { ledger.Error } {
+    try {
+        ledger.fire(store, app, token, work, now)?
+        fail bad()
+    } catch {
+        e => { if e.code != "STALE_EPOCH" { fail e } }
+    }
+}
+
+// The guard seals whatever start the ticket carries. Only the comparison
+// with the durable row under the release writer can refuse another input.
+priv fn altered(store: ledger.Store, app: stage.Stage, ticket: ledger.Ticket, mut h: guard.Handle) needs { ledger.Os, ledger.Sql, guard.Os, stage.Files } fails { ledger.Error } {
+    let copy = ticket.clone()
+    if ticket.start is .Object(fields) {
+        let changed = fields.clone()
+        for i in 0..changed.len() {
+            if changed[i].key == "input" { changed[i].value = codec.Value.Null }
+        }
+        copy.start = codec.Value.Object(move changed)
+    } else { fail bad() }
+    try {
+        let _ = ledger.launch(store, app, copy, mut h)?
+        fail bad()
+    } catch {
+        e => { if e.code != "STALE_EPOCH" { fail e } }
+    }
+}
+
+// An operator can observe the draining owner, with the worker's own epoch
+// and session. Only the worker's ACTIVE capability may act on its slot.
+priv fn draining(store: ledger.Store, app: stage.Stage, token: ledger.Owner) -> ledger.Owner needs { ledger.Os, ledger.Sql } fails { ledger.Error } {
+    let owner = ledger.observe(store, app)?
+    if owner.state != "DRAINING" || owner.epoch != token.epoch || owner.session != token.session { fail bad() }
+    move owner
+}
+
+priv fn refused_drainer(store: ledger.Store, app: stage.Stage, ticket: ledger.Ticket, report: guard.Report, now: i64) needs { ledger.Os, ledger.Sql } fails { ledger.Error } {
+    let copy = ticket.clone()
+    copy.owner = draining(store, app, ticket.owner)?
+    try {
+        let _ = ledger.settle(store, app, copy, report, now)?
+        fail bad()
+    } catch {
+        e => { if e.code != "STALE_EPOCH" { fail e } }
     }
 }
 
@@ -183,9 +248,18 @@ priv fn once(store: ledger.Store, app: stage.Stage, token: ledger.Owner, mode: s
         std.sys.Stdio.write_out("${work.kind} ${work.head.sequence} ${work.due}\n")?
         return
     }
-    if mode == "fire" || mode == "eligible" {
-        if mode == "eligible" && (work.kind != "TIMER" || work.due > now) { fail bad() }
+    if mode == "fire" || mode == "eligible" || mode == "candidates" || mode == "draining-fire" {
+        if mode != "fire" && (work.kind != "TIMER" || work.due > now) { fail bad() }
         pause(mode, "eligible")?
+        if mode == "candidates" {
+            candidates(store, app, token, work, now)?
+            pause(mode, "candidates")?
+        }
+        if mode == "draining-fire" {
+            pause(mode, "draining-fire")?
+            refused_fire(store, app, draining(store, app, token)?, work, now)?
+            return
+        }
         ledger.fire(store, app, token, work, now)?
         return
     }
@@ -199,7 +273,8 @@ priv fn once(store: ledger.Store, app: stage.Stage, token: ledger.Owner, mode: s
     let sample = if mode == "backward" { now - 1 } else { now }
     let start = ledger.start_attempt(store, app, claim, sample)?
     pause(mode, "started")?
-    if mode == "abandon" {
+    if mode == "altered" { altered(store, app, start, mut h)? }
+    if mode == "abandon" || mode == "altered" {
         let _ = ledger.abandon(store, app, start, now)?
         return
     }
@@ -209,6 +284,10 @@ priv fn once(store: ledger.Store, app: stage.Stage, token: ledger.Owner, mode: s
         if report.verified is .None { fail bad() }
     }
     pause(mode, "reported")?
+    if mode == "draining-settle" {
+        pause(mode, "draining-settle")?
+        refused_drainer(store, app, start, report, now)?
+    }
     if mode == "stale" {
         stale(store, app, start, report, now)?
         pause(mode, "stale")?
