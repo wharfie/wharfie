@@ -106,6 +106,11 @@ int __wrap_wf_db_shared(sqlite3_file *f) {
 int __real_wf_db_reserved(sqlite3_file *, int *);
 int __wrap_wf_db_reserved(sqlite3_file *f, int *held) {
     if (fault("journal-deadline") && resumed) report('R'); // the expired read returned success
+    static int asked;
+    if (fault("rollback-first") && !asked) {
+        asked = 1;
+        pause_at('W'); // header read while the writer still holds RESERVED
+    }
     return __real_wf_db_reserved(f, held);
 }
 
@@ -251,6 +256,39 @@ ssize_t __wrap_pread(int fd, void *dst, size_t n, off_t at) {
     return __real_pread(fd, dst, n, at);
 }
 
+// SQLite's own reads, and the ledger's through the same handle. A page the
+// disk cannot read: fail SQLite's read of exactly that page, then every read
+// that reaches it. Like the kernel, return the bytes before it first.
+ssize_t __real_pread64(int, void *, size_t, off_t);
+ssize_t __wrap_pread64(int fd, void *dst, size_t n, off_t at) {
+    static off_t lost;
+    static int again;
+    const char *name = getenv("WF_TEST_FAULT");
+    if (name && !strncmp(name, "page-", 5)) {
+        off_t page = (atoi(name + 5) - 1) * 4096;
+        if (page < 4096) _exit(86);
+        if (!lost && n == 4096 && at == page) {
+            lost = page;
+            report('E');
+        } else if (lost && at < lost && at + (off_t)n > lost) {
+            return __real_pread64(fd, dst, lost - at, at);
+        } else if (lost && at == lost && n > 4096 && !again) {
+            again = 1;
+            report('R');
+        }
+        if (lost && at == lost) {
+            errno = EIO;
+            return -1;
+        }
+    }
+    if (fault("reread-slow") && n == 65536 && !at) {
+        report('W');
+        struct timespec wait = {.tv_sec = 1, .tv_nsec = 600000000};
+        if (nanosleep(&wait, NULL)) _exit(87);
+    }
+    return __real_pread64(fd, dst, n, at);
+}
+
 int __real_wf_dir_stat(int, const char *, int, uint64_t *, uint64_t *, uint32_t *, uint32_t *, uint64_t *);
 int __wrap_wf_dir_stat(int dir, const char *path, int flags, uint64_t *dev, uint64_t *ino,
                        uint32_t *mode, uint32_t *uid, uint64_t *links) {
@@ -332,6 +370,11 @@ static int journal_open(const char *path, int flags, int mode) {
 int __real_sqlite3_step(sqlite3_stmt *);
 int __wrap_sqlite3_step(sqlite3_stmt *stmt) {
     static int busy, lost, aborted;
+    if (fault("step-11") && sqlite3_sql(stmt) && !strcmp(sqlite3_sql(stmt), "PRAGMA integrity_check") &&
+        file_db(sqlite3_db_handle(stmt))) {
+        report('C');
+        return SQLITE_CORRUPT;
+    }
     if (fault("reuse") && sqlite3_sql(stmt) && !strcmp(sqlite3_sql(stmt), "COMMIT") &&
         file_db(sqlite3_db_handle(stmt))) {
         sqlite3_vfs *v = sqlite3_vfs_find(NULL);

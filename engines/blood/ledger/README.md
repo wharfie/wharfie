@@ -404,6 +404,11 @@ after verifying autocommit and no remaining writer. Other processes then
 drain, release, reacquire or replace before the first caller sees `IOERR`.
 Require a fresh snapshot, integrity check, decision lookup and no resend.
 
+To tell damage from a failed read, fail SQLite's own read of page 2, 3 or
+20 with `EIO`, and every later read that reaches it. Require `IO`. Change a
+byte on page 3 or 20 instead and require `INTEGRITY`. Delay the reread past
+1500 ms, or extend the damaged file past 1 GiB, and require `IO` again.
+
 For the journal cuts the wrapped link stops immediately after anonymous
 creation, `linkat`, or the Unix VFS's successful `open` before SQLite can
 correct the mode. Verify the caller's mask, inode, links, mode and zero

@@ -67,5 +67,7 @@ SQLite witnesses. They cover a second growing COMMIT, shortened lengths
 with and without a synced page 1, consecutive deaths reusing one inode,
 an incompatible 19-page test schema with a substituted physical prefix,
 zeroed synced headers above changed and restored main pages, and a real
-writer that reuses the file in the middle of a check.
+writer that reuses the file, or rolls back and deletes it, in the middle
+of a check. Three killed writers that leave two torn records in one file,
+and bare magic bytes on a sector boundary, must both be accepted.
 The historical `blood.m1.1` schema already included `acquisitions`.
