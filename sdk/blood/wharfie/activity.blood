@@ -108,7 +108,7 @@ pub fn serve(
     let end: u64 = loop {
         if attempt.frame_end()? is .Some(n) { break n }
         if attempt.eof { fail Invalid {} }
-        let _ = attempt.pump([], -1)
+        let _ = attempt.pump(false, -1)
     }
     let call = read_start(attempt.inbox.view_range(PREFIX, end))?
     attempt.inbox.consume(end)
@@ -121,6 +121,9 @@ pub fn serve(
         let result = run(call, mut attempt)
         try attempt.outcome(result)
     } else { .None }
+    // A cancel or the deadline still decides until the terminal's first byte is out, so wait for
+    // room before asking.
+    attempt.room()
     let stop = attempt.wait(0)
     // Part of a cancel is here, so the host has accepted it. No result or deadline may cross it.
     if !attempt.inbox.is_empty() { stop = .Some(.Broken) }
@@ -139,7 +142,7 @@ pub fn Attempt.wait(mut a: Attempt, ms: u64) -> Option<Interruption> needs { std
     let until = (std.sys.Clock.now() / 1000000).saturating_add(ms)
     let timeout: u64 = 0
     loop {
-        let (read, _) = a.pump([], timeout.to_i32())
+        let (read, _) = a.pump(false, timeout.to_i32())
         a.read_control()
         if a.stopped is .Some(.Broken) { return a.stopped }
         // Take everything the host has already sent before answering or looking at the clock.
@@ -163,13 +166,16 @@ pub fn Attempt.wait(mut a: Attempt, ms: u64) -> Option<Interruption> needs { std
     }
 }
 
-/// Sends one structured log. `fields` is an object. A log that can't be encoded or that exceeds
-/// the protocol's limits is not sent, and the attempt ends as `protocol-failed`.
+/// Sends one structured log, and waits while the host isn't reading. `fields` is an object. A log
+/// that can't be encoded or that exceeds the protocol's limits is not sent, and the attempt ends as
+/// `protocol-failed`.
 pub fn Attempt.log(
     mut a: Attempt, level: Level, message: str, fields: std.json.Value,
 ) needs { std.os.Libc, std.sys.Clock } {
-    if a.wait(0) is .Some(why) && why != .Cancelled { return }
     let built: Option<std.bytes.Bytes> = try a.log_record(level, message, fields)
+    // The deadline may pass while this waits. A log dropped here counts for nothing.
+    a.room()
+    if a.wait(0) is .Some(why) && why != .Cancelled { return }
     if built is .Some(bytes) {
         a.log_bytes += bytes.len() - PREFIX
         if a.sequence < MAX_LOGS && a.log_bytes <= MAX_LOG_BYTES {
@@ -241,16 +247,32 @@ priv fn frame(message: std.json.Value) -> std.bytes.Bytes fails { Invalid } {
     out
 }
 
-// Keeps taking host bytes while stdout is blocked, so neither side can deadlock the other.
+// Waits until stdout has room. Keeps taking host bytes meanwhile, so neither side can deadlock the
+// other.
+priv fn Attempt.room(mut a: Attempt) needs { std.os.Libc } {
+    loop {
+        let (_, room) = a.pump(true, -1)
+        if room { return }
+    }
+}
+
+// Sends a whole frame. Callers wait for `room`, check for an interruption and then call this. One
+// that lands after the check can't be honored: the first byte may be out already, and a frame that
+// has started must be finished.
 priv fn Attempt.send(mut a: Attempt, bytes: [u8]) needs { std.os.Libc } {
     a.sequence += 1
     let sent: u64 = 0
-    while sent < bytes.len() {
+    loop {
         // Linux never blocks a write this small on a pipe that polls writable, so the SDK can
         // leave O_NONBLOCK alone on a description it may share.
         let end = std.num.min(sent + 4096, bytes.len())
-        let (_, written) = a.pump(bytes[sent..end], -1)
-        sent += written
+        try {
+            sent += std.os.Libc.write(a.output, bytes[sent..end])?.to_u64()
+        } catch {
+            std.os.Errno { code } => retry(code)
+        }
+        if sent == bytes.len() { return }
+        a.room()
     }
 }
 
@@ -268,32 +290,36 @@ priv fn take(fd: i32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
     own
 }
 
-// Waits for either pipe, then reads host bytes and writes `out` at most once each. Returns the
-// byte counts. There is no one left to report a broken pipe to, so that ends the process.
-priv fn Attempt.pump(mut a: Attempt, out: [u8], timeout: i32) -> (u64, u64) needs { std.os.Libc } {
+// Waits for host bytes and, if `writing`, for room in stdout. Reads at most once. Returns how many
+// bytes it read and whether there is room.
+priv fn Attempt.pump(mut a: Attempt, writing: bool, timeout: i32) -> (u64, bool) needs { std.os.Libc } {
     // One whole frame is all the host may send now. Leave anything far beyond it in the pipe.
     let reading = !a.eof && a.inbox.len() <= PREFIX + MAX_BODY
     let fds = std.os.poll_batch(if reading { a.input } else { -1 }, std.os.POLLIN)
     fds.items[1] = std.os.PollFd {
-        fd: if out.len() > 0 { a.output } else { -1 }, events: std.os.POLLOUT, revents: 0
+        fd: if writing { a.output } else { -1 }, events: std.os.POLLOUT, revents: 0
     }
     let read: u64 = 0
-    let written: u64 = 0
+    let room = false
     try {
         let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(2), timeout)?
+        room = fds.items[1].revents != 0
         if fds.items[0].revents != 0 {
             let space = a.chunk.slice_mut(0, CHUNK)
             read = std.os.Libc.read(a.input, mut space)?.to_u64()
             a.inbox.push_bytes(a.chunk.view_range(0, read))
             a.eof = read == 0
         }
-        if fds.items[1].revents != 0 { written = std.os.Libc.write(a.output, out)?.to_u64() }
     } catch {
-        std.os.Errno { code } => {
-            if code != std.os.EINTR && code != std.os.EAGAIN { std.os.exit(1) }
-        }
+        std.os.Errno { code } => retry(code)
     }
-    (read, written)
+    (read, room)
+}
+
+// Returns if the caller should make the failed call again. There is no one left to report a broken
+// pipe to, so that ends the process.
+priv fn retry(code: i32) needs { std.os.Libc } {
+    if code != std.os.EINTR && code != std.os.EAGAIN { std.os.exit(1) }
 }
 
 // Where the frame at the front of the inbox ends, once all of it has arrived. A bad length fails

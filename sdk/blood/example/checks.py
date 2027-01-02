@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import termios
 from threading import Timer
 import time
 
@@ -16,6 +17,7 @@ import time
 PROGRAMS = Path(sys.argv[1]).resolve()
 CONTRACT = Path(__file__).resolve().parents[3] / "conformance/v1"
 LIMIT = 1 << 20
+PAGE = 4096
 PROTOCOL = {"protocol": "wharfie.activity", "protocolVersion": 1}
 PREFIXES = {"revisionId": "wrv1_", "runId": "wfr_", "invocationId": "wfi_", "attemptId": "wla_"}
 IDS = {key: prefix + "a" * 43 for key, prefix in PREFIXES.items()}
@@ -82,9 +84,18 @@ def records(output):
     return found
 
 
-def attempt(program, sent, later=b"", at=0, args=(), **settings):
+def asleep_behind_a_page(job):
+    """Whether the program sleeps while stdout holds one unread page, which is all it has room for.
+    None of these programs sleeps then for any other reason."""
+    unread = int.from_bytes(fcntl.ioctl(job.stdout, termios.FIONREAD, bytes(4)), sys.byteorder)
+    state = Path(f"/proc/{job.pid}/stat").read_text().rpartition(") ")[2][0]
+    return unread == PAGE and state == "S"
+
+
+def attempt(program, sent, later=b"", at=0, args=(), blocked=False, **settings):
     """Return the exit status and every record. Stdin stays open through the exit. `later` goes out
-    in one write once the first record arrives, but not before the time `at`."""
+    in one write once the first record arrives, but not before the time `at`. With `blocked`, stdout
+    has room for one page, the program must fill it, and nothing is read until `later` is out."""
     with tempfile.TemporaryDirectory() as witness:
         env = {"WHARFIE_NATIVE_MODE": "activity", "WHARFIE_SETTING_WITNESS": witness} | settings
         with subprocess.Popen([PROGRAMS / program, *args], env=env, bufsize=0, cwd=witness,
@@ -95,10 +106,16 @@ def attempt(program, sent, later=b"", at=0, args=(), **settings):
             # Room for any `later`, so the program finds all of it at once.
             fcntl.fcntl(job.stdin, fcntl.F_SETPIPE_SZ, LIMIT)
             output = b""
+            if blocked:
+                fcntl.fcntl(job.stdout, fcntl.F_SETPIPE_SZ, PAGE)
             try:
                 job.stdin.write(sent)
-                if later:
+                if blocked:
+                    while job.poll() is None and not asleep_behind_a_page(job):
+                        time.sleep(0.01)
+                elif later:
                     output = job.stdout.read(4)
+                if blocked or later:
                     time.sleep(max(0, at - time.time()))
                     job.stdin.write(later)
             except BrokenPipeError:
@@ -138,6 +155,32 @@ def interruptions():
     answer = said(attempt("handler", request, frame(CANCEL.ljust(65536 - 4)) + frame(CANCEL)))
     expect("cancel-then-extra", (*answer, time.time() < due),
            (0, ["ready", "protocol-failed"], True))
+
+
+def blocked():
+    def texts(*values, later=b"", **fields):
+        at = fields["deadlineUnixMs"] / 1000 + 0.1 if fields else 0
+        request = frame(start("texts", values, **fields))
+        return attempt("misuse", request, later, at, blocked=True)
+
+    def order(answer):
+        status, found = answer
+        return status, [(one["type"], one.get("sequence")) for one in found]
+
+    def soon():
+        return milliseconds(time.time() + 2)
+
+    # This log's frame is exactly one page, so stdout takes no byte of the next frame.
+    page = "x" * (PAGE - len(frame(encode(record(1, "log", level="info", message="", fields={})))))
+    expect("blocked-result-cancel", order(texts(page, "result", later=frame(CANCEL))),
+           (0, [("log", 1), ("cancelled", 2)]))
+    expect("blocked-result-deadline", order(texts(page, "result", deadlineUnixMs=soon())),
+           (0, [("log", 1), ("deadline-exceeded", 2)]))
+    expect("blocked-log-deadline", order(texts(page, "late", "result", deadlineUnixMs=soon())),
+           (0, [("log", 1), ("deadline-exceeded", 2)]))
+    # A page of this result is out before the cancel, so the rest must follow.
+    expect("started-result", texts("x" * 3 * PAGE, later=frame(CANCEL)),
+           (0, [record(1, "completed", result="x" * 3 * PAGE)]))
 
 
 def process():
@@ -258,6 +301,7 @@ def guide():
 
 if __name__ == "__main__":
     interruptions()
+    blocked()
     process()
     limits()
     documents()

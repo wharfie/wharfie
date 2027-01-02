@@ -62,7 +62,7 @@ priv fn delay(spelling: str) -> Option<std.json.Value> {
 
 priv fn activity() -> u8 needs { std.os.Libc, Shell, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     try {
-        wharfie.serve(["late", "stray"]) { call, mut attempt => try run(call, mut attempt) }?
+        wharfie.serve(["late", "stray", "texts"]) { call, mut attempt => try run(call, mut attempt) }?
         0
     } catch {
         wharfie.Invalid {} => 64
@@ -73,6 +73,13 @@ priv fn run(call: wharfie.Call, mut attempt: wharfie.Attempt) -> std.json.Value
     needs { std.os.Libc, Shell, std.sys.Stdio, std.sys.Clock }
     fails { wharfie.Failure }
 {
+    if call.activity == "texts" {
+        // Log every text but the last, and return that.
+        let .List { items } = call.input.clone() else { return .Null }
+        let last = items.len() - 1
+        for i in 0..last { log(mut attempt, items[i].as_str() ?? "") }
+        return items[last].clone()
+    }
     log(mut attempt, "ready")
     if call.activity == "stray" {
         let _ = try std.sys.Stdio.write_out("stray")
