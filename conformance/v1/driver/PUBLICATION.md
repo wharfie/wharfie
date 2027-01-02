@@ -192,7 +192,9 @@ from accepted syscall results after the `withhold-exit` hit:
 Any other read fails `unobserved-confirmation`. On the socket that is every
 read that the judge did not record, whatever the call: `preadv2`,
 `recvmmsg`, a kernel copy, or an ordinary read by a fork of the worker. On
-the `.exit` file it is a mapping or a kernel copy.
+the `.exit` file it is a mapping or a kernel copy made after the guard's
+first write to it. A read of either that is still under way at the sample
+fails too, and so does one of the file whose reader died first.
 
 For `live-exit-unconfirmed` sample after the ABANDONED transaction. The Rust
 worker reaps its guard before it reads a seal, so a sample at the reap would

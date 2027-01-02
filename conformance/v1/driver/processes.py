@@ -496,6 +496,9 @@ class RustChannel(GuardChannel):
         # The worker had read exactly this acknowledgement at the hit. Any
         # later byte on the ordered stream was still to come.
         require(self.withheld and self.answers[:1] == b"\x01", "guard-delivery")
+        # The kernel can fill a buffer that another thread already sees
+        # before we do. A dead task's read is no longer expected to return.
+        require(self.reading.isdisjoint(self.worker.observer.io_stops), "unobserved-confirmation")
         times = self.worker.observer.exit_times
         return Confirmation(sent=bytes(self.answers[1:]), received=bytes(self.received) + receipt,
                             live=times.get(self.worker.proc.pid, float("inf")) > times[self.guard])
@@ -979,7 +982,7 @@ class LaunchAudit(EntryAudit):
                 if gate and name.startswith("pipe:"):
                     return gate.feed(name, pid, number, args)
                 return
-            if not stat.S_ISREG(os.stat(fd).st_mode):
+            if not stat.S_ISREG(opened(fd, os.stat).st_mode):
                 return
         # Let the sender and any outstanding private reader run. Neither
         # a concurrent commit nor an in-flight publication may turn an
@@ -1276,6 +1279,7 @@ class ReceiptReads(EntryAudit):
         self.files, self.observer = files, files.observer
         self.data = {}
         self.opaque = set()  # inodes read without showing us the bytes
+        self.waiting = {}  # each task's file read that has not returned, and its process
         super().__init__((*self.READS, *self.OTHER), self.observe)
 
     def observe(self, pid, number, args):
@@ -1294,20 +1298,29 @@ class ReceiptReads(EntryAudit):
             if isinstance(gate, RustChannel) and pid not in gate.reading:
                 self.opaque.add(key)
             return
-        source = self.files.sources.get(key)
-        if source is None or thread_group(pid) == source[0]:
-            return  # not guard evidence, or the guard itself
+        if not stat.S_ISREG(info.st_mode):
+            return
+        leader = thread_group(pid)
         if number not in self.READS:
-            self.opaque.add(key)
+            if self.evidence(key, leader):
+                self.opaque.add(key)
             return
         vectors = buffers(pid, number, args)
-        data = self.data.setdefault(key, bytearray())
+        self.waiting[pid] = key, leader
 
         def accepted(size):
-            if size > 0:
-                data.extend(accepted_bytes(pid, vectors, size, size))
+            # Decide at the return. The guard's first write to this file can
+            # overtake a read that we have already resumed.
+            del self.waiting[pid]
+            if size > 0 and self.evidence(key, leader):
+                self.data.setdefault(key, bytearray()).extend(accepted_bytes(pid, vectors, size, size))
 
         return accepted
+
+    def evidence(self, key, leader):
+        """Did a guard write this file, and is this a process other than that guard?"""
+        source = self.files.sources.get(key)
+        return source is not None and source[0] != leader
 
     def confirmation(self, app, transcript):
         """What the worker could learn of the exit, or None without Rust's seal.
@@ -1321,7 +1334,9 @@ class ReceiptReads(EntryAudit):
             return None
         info = os.fstat(transcript)
         other = info.st_dev, info.st_ino
-        require(self.opaque <= {other}, "unobserved-confirmation")
+        # A reader that died can have passed on what we never saw it receive.
+        unseen = {key for key, leader in self.waiting.values() if self.evidence(key, leader)}
+        require(self.opaque | unseen <= {other}, "unobserved-confirmation")
         return gate.confirmation(b"".join(data for key, data in self.data.items() if key != other))
 
 
@@ -1444,7 +1459,7 @@ class NoRequests(EntryAudit):
         # Keep a descriptor even if a sender renames or unlinks immediately.
         # Check bytes after supervision, independently of the exported rows.
         records = self.guards if leader == app.parent else self.transactions
-        info = os.stat(path)
+        info = opened(path, os.stat)
         key = info.st_dev, info.st_ino
         require(stat.S_ISREG(info.st_mode), "effect-private-file")
         if key not in records:
@@ -2342,9 +2357,19 @@ class Observer:
 
     def proceed(self, pid, sig):
         observe = pid in self.writers or pid in self.io_stops
-        if libc.ptrace(SYSCALL if observe else CONT, pid, 0, sig) != 0:
+        stop = self.trace_stops.get(pid)
+        # A dying task can already wait at its exit event. Resuming it there
+        # by mistake would hide that event and skip the checks it needs.
+        lost = stop != EVENT_EXIT and left_stop(pid)
+        if not lost and libc.ptrace(SYSCALL if observe else CONT, pid, 0, sig) != 0:
             if ctypes.get_errno() != errno.ESRCH:
                 raise Violation("trace-continue")
+            lost = True
+        if lost:
+            if stop == EVENT_SECCOMP:
+                # Its call will never run, so expect no return from it.
+                self.io_stops.pop(pid, None)
+                self.receiving.discard(pid)
             self.lost_task(pid, "trace-continuation-lost")
             return
         self.trace_stops.pop(pid, None)
