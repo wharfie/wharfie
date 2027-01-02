@@ -7,14 +7,14 @@ priv fn entry_step(db: Db, sql: str, expected: i32) -> bool needs { Sql } fails 
     let statement = Sql.prepare(db, sql, mut rc)
     if statement is .None {
         if rc % 256 == 5 { return false }
-        fail sql_error(rc)
+        fail sql_failed(db, rc)
     }
     let s = statement ?? fail io()
     let step = Sql.step(s)
     let finished = Sql.finish(s)
     if step % 256 == 5 { return false }
-    if step != expected { fail sql_error(step) }
-    if finished != 0 { fail sql_error(finished) }
+    if step != expected { fail sql_failed(db, step) }
+    if finished != 0 { fail sql_failed(db, finished) }
     true
 }
 

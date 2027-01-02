@@ -268,11 +268,39 @@ history. An unprovable partial marker or a binding mismatch gives
 results advance the buffer and file offsets together. Retry `EINTR`.
 Only EOF proves a short prefix or a missing base tail.
 Storage errors on open, stat or `pread` give `IO`. SQLite `CORRUPT` (11)
-and `NOTADB` (26) give `INTEGRITY` at prepare as well as step.
+and `NOTADB` (26) give `INTEGRITY` at prepare as well as step, but only
+after the check below.
 
 The format forbids DDL, VACUUM, auto-vacuum and binding changes after
 publication. A future format must prove its own stable layout. The Python
 observer uses `immutable=1` only on quiescent, journal-free stores.
+
+### Damage or a failed read?
+
+SQLite 3.55.0 reports some failed page reads as damage. `unixRead` returns
+`SQLITE_IOERR_CORRUPTFS` for `EIO`, `ERANGE`, `ENXIO` and `EDEVERR`. A
+running statement changes that to `SQLITE_CORRUPT` (`abort_due_to_error`),
+and `integrity_check` lists the page as text (`checkTreePage`).
+
+So before [the SQL helpers](lib/sql.blood) report `INTEGRITY` for either
+result, they read the whole main file once through the connection's own
+handle. If every read succeeds, report `INTEGRITY`. If one fails, report
+`IO`. The read stops after 1500 ms or 1 GiB, and then also reports `IO`:
+the damage was not confirmed. This time is in addition to the entry budget.
+A fault that clears before this read is still reported as damage.
+Judgements about rows that SQLite did return are unaffected.
+
+The read uses `xRead` with explicit offsets. It opens and closes nothing,
+takes no lock and never enters the pager or its cache. `unixRead` changes
+only the handle's `lastErrno`, which SQLite sets again before each use. We
+don't use `SQLITE_FCNTL_LAST_ERRNO`, because a successful read doesn't
+clear it. Lines refer to the pinned `sqlite3.c`:
+
+| When it runs | Why it is safe |
+| --- | --- |
+| A statement is still open | `unixRead` (45430) and `seekAndRead` (45381) use `pread`, so no file position moves under the statement. Cached pages belong to the pager and are not touched. `sqlite3_db_handle` (97004) only returns a field, and `SQLITE_FCNTL_FILE_POINTER` (196844) only returns the pager's handle. |
+| A write transaction has changed or spilled pages | Changed pages are in the pager's cache. Spilled ones are already in the file, written under EXCLUSIVE (`pagerStress`, 64974). The read checks only that bytes can be read, not what they say. |
+| SQLite has already rolled back | `pager_end_transaction` (62391) and `pager_unlock` (62184) close the journal and release locks, but leave the main file open. Only `sqlite3PagerClose` (64541) closes it. Another writer may be changing the file by then, which doesn't matter for the same reason. |
 
 ### What recovery may restore
 

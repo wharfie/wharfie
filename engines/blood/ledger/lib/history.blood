@@ -143,7 +143,7 @@ priv fn verify_receipt(db: Db, app: stage.Stage, s: Stmt) needs { Sql } fails { 
 priv fn verify_all(db: Db, app: stage.Stage) -> Owner needs { Sql } fails { Error } {
     if Sql.autocommit(db) != 0 { fail io() }
     binding(db, app)?
-    expect(db, "PRAGMA integrity_check", "ok")?
+    check_integrity(db)?
     let owner = check_authority(db)?
     let s = query(db, "SELECT run,name,workflow,plan,input,caller,epoch,session,session_digest,event_seal,request,admission_id FROM receipts", [])?
     defer { let _ = Sql.finish(s) }

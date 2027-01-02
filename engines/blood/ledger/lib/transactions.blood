@@ -171,11 +171,11 @@ priv fn needs_readback(db: Db) -> bool needs { Sql } fails { Error } {
     let ended = Sql.autocommit(db) == 1 && Sql.state(db, c"main") == 0
     let finished = Sql.finish(s)
     let rc = if step == 101 { finished } else { step }
-    if !ended || rolled_back != 0 { fail sql_error(rc) }
+    if !ended || rolled_back != 0 { fail sql_failed(db, rc) }
     if step == 101 && finished == 0 { return false }
     // A lost I/O result with neither a pending writer nor an observed
     // rollback requires durable verification. Never retry the mutation.
-    if rc % 256 != 10 { fail sql_error(rc) }
+    if rc % 256 != 10 { fail sql_failed(db, rc) }
     true
 }
 
