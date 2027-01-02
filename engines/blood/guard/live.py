@@ -57,8 +57,9 @@ def trial(options, name):
 CATCHABLE = set(range(1, 65)) - {signal.SIGKILL, signal.SIGSTOP}
 # ptrace reports an exec with SIGTRAP, so the observer needs it unblocked.
 WITHHELD = CATCHABLE - {signal.SIGTRAP}
-# A language runtime may install its own handlers for these at startup.
-FAULTS = {signal.SIGILL, signal.SIGTRAP, signal.SIGBUS, signal.SIGFPE, signal.SIGSEGV}
+# Blood 0.0.30 installs its own crash handlers for these at startup, so the
+# worker and the guard no longer ignore them. An exec clears the handlers.
+FAULTS = {signal.SIGILL, signal.SIGTRAP, signal.SIGABRT, signal.SIGBUS, signal.SIGFPE, signal.SIGSEGV}
 
 
 @contextmanager
