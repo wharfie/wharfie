@@ -152,6 +152,17 @@ final `diagnostic` applies the same rule to an unclassified query. Never
 attach `Refusal::Stale` as context to a query. The stale-binding cuts count
 a rejection only when that comparison is its root cause.
 
+When a step succeeds but the next one can never start,
+`History::activate_successor` fails the run in that same event. The output
+and the cursor stay at the step that succeeded, and nothing is created for
+the next one. The disposition is `ACTIVITY_SUCCESSOR_FAILED` or
+`TIMER_SUCCESSOR_FAILED`, and `details.stepId` names the step that could not
+start. Only `History::activate` decides this, from the canonical size of
+the selected request and the timer's due time. Return every other failure
+as an error, so the transaction aborts. Admission refuses an impossible
+first step. Replay decides again from the retained rows. See the
+[limits and tests](../../sdk/rust/resident/tests/portable/README.md#any-step-before-one-that-can-never-start).
+
 Each authored value has 64 levels to itself, so portable `error.details`
 can use all 64. The embedded resident also counts the `error` wrapper and
 stops at 63. Keep that limit: after a rollback, an earlier build must still
@@ -224,4 +235,5 @@ Only the joint gate covers cross-engine roots and the complete inventory.
 The [local-v1 decisions](../../conformance/v1/decisions.md#local-v1) extend
 beyond this timer profile: direct runs and signals, durable log append,
 interruption/deadline races, writer holds and reconciliation, admission
-pause, successor overflow, full boundary and storage fault matrices.
+pause, successor overflow after a signal or reconciliation, full boundary
+and storage fault matrices.

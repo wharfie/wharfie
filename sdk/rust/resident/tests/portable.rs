@@ -70,6 +70,11 @@ impl Trial {
     }
 
     fn stage(program: &str) -> Result<Self> {
+        Self::planned(program, |_| {})
+    }
+
+    // Change the steps before the descriptor is pinned.
+    fn planned(program: &str, edit: impl FnOnce(&mut Vec<Value>)) -> Result<Self> {
         let stage = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir()?;
@@ -87,6 +92,8 @@ impl Trial {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
             descriptor["payloads"][key] = json!({"bytes":size,"sha256":sha(&fs::read(path)?)});
         }
+        let steps = &mut descriptor["contract"]["workflows"]["check"]["steps"];
+        edit(steps.as_array_mut().context("missing steps")?);
         let bytes = serde_json::to_vec(&descriptor)?;
         fs::write(stage.path().join("descriptor.json"), &bytes)?;
         let input = stage
@@ -780,9 +787,13 @@ fn release_cli_and_restart_use_the_public_surface() -> Result<()> {
 }
 
 fn wait_for(t: &Trial, root: &Path, status: &str) -> Result<()> {
+    wait_for_run(t, root, "run", status)
+}
+
+fn wait_for_run(t: &Trial, root: &Path, name: &str, status: &str) -> Result<()> {
     let start = Instant::now();
     loop {
-        let doc = t.ok(root, &["inspect", "--name", "run", "--json"])?;
+        let doc = t.ok(root, &["inspect", "--name", name, "--json"])?;
         if doc["current"]["status"] == status {
             return Ok(());
         }

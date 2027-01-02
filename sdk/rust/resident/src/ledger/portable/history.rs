@@ -125,6 +125,9 @@ impl History {
             Phase::Waiting { .. } => "TIMER_WAITING",
             Phase::Uncertain => "ACTIVITY_UNCERTAIN",
             Phase::Completed => "COMPLETED",
+            // Neither a timer nor a completed activity fails by itself, so
+            // here it is the next step that could not start.
+            Phase::Failed { .. } if matches!(step, Step::Timer { .. }) => "TIMER_SUCCESSOR_FAILED",
             Phase::Failed { .. } if invocation == "COMPLETED" => "ACTIVITY_SUCCESSOR_FAILED",
             Phase::Failed { .. } if self.terminal["type"] == "protocol-failed" => "PROTOCOL_FAILED",
             Phase::Failed { .. } => "FAILED",
@@ -152,7 +155,11 @@ impl History {
         ))
     }
 
-    fn activate(&mut self, now: u64) -> Result<Value> {
+    /// Activate the current step, returning its timer if it is one. `None`
+    /// means that it can never start, because its request is too large or
+    /// its due time is not a safe integer. Nothing has changed then. Any
+    /// other failure is an error and aborts the transaction.
+    fn activate(&mut self, now: u64) -> Result<Option<Value>> {
         let run = &mut self.run;
         match run.step() {
             Some(Step::Activity {
@@ -164,10 +171,9 @@ impl History {
             }) => {
                 let input = run.resolve(input)?;
                 let selected = json!({"input":input,"caller":{"metadata":{}}});
-                ensure!(
-                    codec::canonical(&selected).len() <= 983040,
-                    "input too large"
-                );
+                if codec::canonical(&selected).len() > 983040 {
+                    return Ok(None);
+                }
                 push(
                     &mut self.data,
                     "invocations",
@@ -180,36 +186,43 @@ impl History {
             Some(Step::Timer {
                 timer_id, delay_ms, ..
             }) => {
-                let due = now.checked_add(*delay_ms).context("timer overflow")?;
+                if *delay_ms > codec::MAX - now {
+                    return Ok(None);
+                }
+                let due = now + *delay_ms;
                 let timer = json!({"timerId":timer_id,"scheduledAtUnixMs":now,"dueAtUnixMs":due,"firedAtUnixMs":null});
                 run.apply(Event::Waiting { due_ms: due }, now)?;
                 self.data["timer"] = timer.clone();
-                return Ok(timer);
+                return Ok(Some(timer));
             }
             None => self.terminal = json!({"type":"completed","result":run.output()?}),
             _ => bail!("unsupported step"),
         }
-        Ok(Value::Null)
+        Ok(Some(Value::Null))
     }
 
-    fn activity_successor(&mut self, index: usize, generation: u32, now: u64) -> Result<Value> {
-        let run = &mut self.run;
-        // Only the checked event time and declared delay can decide overflow.
-        // All other activation and storage failures abort the transaction.
-        if let Some(Step::Timer { id, delay_ms, .. }) = run.step()
-            && *delay_ms > codec::MAX - now
-        {
-            let error = json!({"name":"WorkflowError","code":"workflow-activity-successor-failed",
-                "message":"Cannot materialize successor.","details":{"stepId":id}});
-            // Run::finish_step advanced past the verified output and reset
-            // the generation. Keep that output at its settled activation.
-            run.cursor = index;
-            run.generation = generation;
-            self.terminal = json!({"type":"failed","error":error});
-            run.phase = Phase::Failed { error };
-            return Ok(Value::Null);
+    /// Activate the step after the one at `index`, which has just succeeded.
+    /// If it can never start, fail the run in this same event instead.
+    fn activate_successor(&mut self, index: usize, generation: u32, now: u64) -> Result<Value> {
+        if let Some(timer) = self.activate(now)? {
+            return Ok(timer);
         }
-        self.activate(now)
+        let run = &mut self.run;
+        let code = match run.request.steps[index] {
+            Step::Activity { .. } => "workflow-activity-successor-failed",
+            Step::Timer { .. } => "workflow-timer-successor-failed",
+            Step::Signal { .. } => bail!("unsupported step"),
+        };
+        let successor = step_id(run.step().context("missing successor")?);
+        let error = json!({"name":"WorkflowError","code":code,
+            "message":"Cannot materialize successor.","details":{"stepId":successor}});
+        // Run::finish_step advanced past the verified output and reset
+        // the generation. Keep that output at its settled activation.
+        run.cursor = index;
+        run.generation = generation;
+        self.terminal = json!({"type":"failed","error":error});
+        run.phase = Phase::Failed { error };
+        Ok(Value::Null)
     }
 
     pub fn start(&self) -> Result<Value> {
@@ -274,7 +287,7 @@ impl History {
                 self.data["receipt"]["admissionSessionDigest"] =
                     json!(codec::sha(session.as_bytes()));
                 receipt["planId"] = json!(run.request.plan_id);
-                self.activate(now)?;
+                self.activate(now)?.context("impossible first step")?;
                 ("ADMITTED", receipt)
             }
             Change::Claim { nonce } => {
@@ -374,7 +387,7 @@ impl History {
                         "outputs",
                         json!({"stepId":id,"stepIndex":step_index,"value":value}),
                     )?;
-                    body["timer"] = self.activity_successor(step_index, generation, now)?;
+                    body["timer"] = self.activate_successor(step_index, generation, now)?;
                 }
                 (status, body)
             }
@@ -390,7 +403,7 @@ impl History {
                     "outputs",
                     json!({"stepId":id,"stepIndex":step_index,"value":value}),
                 )?;
-                self.activate(now)?;
+                self.activate_successor(step_index, generation, now)?;
                 ("TIMER_FIRED", body)
             }
         };
@@ -547,7 +560,7 @@ mod tests {
             let input = json!("x".repeat(size - overhead));
             let request = d.request("run", "check", input)?;
             let mut h = History::new("run", request, &d)?;
-            assert_eq!(h.activate(1).is_ok(), size <= 983040);
+            assert_eq!(h.activate(1)?.is_some(), size <= 983040);
         }
         Ok(())
     }
@@ -562,10 +575,10 @@ mod tests {
         let request = d.request("run", "check", Value::Null)?;
         assert!(Run::new("run", request.clone(), &d.id).is_err());
         let mut safe = History::new("run", request.clone(), &d)?;
-        safe.activate(codec::MAX - delay)?;
+        assert!(safe.activate(codec::MAX - delay)?.is_some());
         assert_eq!(safe.run.due_ms(), Some(codec::MAX));
         let mut overflow = History::new("run", request, &d)?;
-        assert!(overflow.activate(codec::MAX - delay + 1).is_err());
+        assert!(overflow.activate(codec::MAX - delay + 1)?.is_none());
         Ok(())
     }
 }

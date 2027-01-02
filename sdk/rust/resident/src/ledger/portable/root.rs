@@ -591,20 +591,29 @@ mod tests {
         Ok(())
     }
 
+    const PLAN: &[u8] = include_bytes!("../../../../../../conformance/v1/descriptor.json");
+
     fn active_store(root: &Path) -> Result<(Descriptor, Ledger, Authority)> {
-        let d = Descriptor::new(include_bytes!(
-            "../../../../../../conformance/v1/descriptor.json"
-        ))?;
+        let d = Descriptor::new(PLAN)?;
+        let (store, active) = admitted(root, &d, json!({"path":"/input"}))?;
+        Ok((d, store, active))
+    }
+
+    fn admitted(root: &Path, d: &Descriptor, input: Value) -> Result<(Ledger, Authority)> {
         initialize(root, &d.id, None)?;
-        let db = Connection::open(directory(root).join("ledger"))?;
-        db.busy_timeout(Duration::ZERO)?;
-        let mut store = Ledger(db, d.id.clone(), None, Default::default());
-        let request = d.request("run", "check", json!({"path":"/input"}))?;
-        admit(&mut store, &d, "run", request)?;
+        let mut store = connect(root, d)?;
+        let request = d.request("run", "check", input)?;
+        admit(&mut store, d, "run", request)?;
         let tx = store.0.transaction_with_behavior(Immediate)?;
         let active = Authority::read(&tx, &d.id)?.acquire(&tx)?;
         commit(tx, &d.id, None)?;
-        Ok((d, store, active))
+        Ok((store, active))
+    }
+
+    fn connect(root: &Path, d: &Descriptor) -> Result<Ledger> {
+        let db = Connection::open(directory(root).join("ledger"))?;
+        db.busy_timeout(Duration::ZERO)?;
+        Ok(Ledger(db, d.id.clone(), None, Default::default()))
     }
 
     fn assert_busy_abort(error: anyhow::Error) {
@@ -1426,6 +1435,190 @@ mod tests {
         ] {
             assert_eq!(diagnostic(&error), (6, "INTEGRITY"));
             assert_eq!(error.root_cause().to_string(), "changed history");
+        }
+        Ok(())
+    }
+
+    fn planned(steps: Value) -> Result<Descriptor> {
+        let mut doc = codec::parse(PLAN)?;
+        doc["contract"]["workflows"]["check"]["steps"] = steps;
+        Descriptor::new(&codec::canonical(&doc))
+    }
+
+    fn activity(id: &str, input: Value) -> Value {
+        json!({"id":id,"kind":"activity","activity":id,"input":input})
+    }
+
+    fn timer(id: &str, delay: u64) -> Value {
+        json!({"id":id,"kind":"timer","delayMs":delay})
+    }
+
+    // Complete the first activity at 3 ms.
+    fn complete(store: &mut Ledger, d: &Descriptor, epoch: i64, result: &Value) -> Result<History> {
+        let (mut h, start) = start_attempt(store, d, epoch)?;
+        let reply = json!({"protocol":"wharfie.activity","protocolVersion":1,"sequence":1,
+            "attemptId":start["attemptId"],"type":"completed","result":result});
+        settle_attempt(store, &mut h, &start, &reply, 3)?;
+        Ok(h)
+    }
+
+    fn fire(store: &mut Ledger, d: &Descriptor, observed: u64) -> Result<History> {
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        let mut h = checked(&tx, d, "run")?;
+        let epoch = h.run.epoch;
+        h.publish(&tx, Change::Fire, &[], epoch, observed)?;
+        commit(tx, &d.id, Some(&h))?;
+        Ok(h)
+    }
+
+    #[test]
+    fn a_step_that_can_never_start_fails_the_run_at_the_one_before_it() -> Result<()> {
+        let empty = json!({"input":"","caller":{"metadata":{}}});
+        let room = 983_040 - codec::canonical(&empty).len();
+        let first = activity("capture", json!({"kind":"literal","value":null}));
+        // Every plan also holds this. It is too large, but no step selects it.
+        let ignored = json!("x".repeat(983_041));
+        let ok = json!("ok");
+        for past in [false, true] {
+            let selected = json!("x".repeat(room + usize::from(past)));
+            let output = activity("verify", json!({"kind":"step-output","step":"capture"}));
+            let input = activity("verify", json!({"kind":"workflow-input"}));
+            // The wait is due at 8 ms. Firing it then puts the next timer
+            // exactly at the limit.
+            let (wait, again) = (timer("wait", 5), timer("again", codec::MAX - 8));
+            let late = 8 + u64::from(past);
+            for (steps, input, result, fired) in [
+                (json!([first, output]), &ignored, &selected, None),
+                (json!([first, wait, again]), &ignored, &ok, Some(late)),
+                (json!([first, wait, input]), &selected, &ignored, Some(8)),
+            ] {
+                let root = tempfile::tempdir()?;
+                let d = planned(steps)?;
+                let (mut store, active) = admitted(root.path(), &d, input.clone())?;
+                let mut before = checked(&store.0, &d, "run")?;
+                let mut h = complete(&mut store, &d, active.row.epoch, result)?;
+                if let Some(at) = fired {
+                    before = h;
+                    h = fire(&mut store, &d, at)?;
+                }
+                drop(store);
+
+                // Replay has to reach the same decision from the rows alone.
+                let mut store = connect(root.path(), &d)?;
+                let retained = checked(&store.0, &d, "run")?;
+                assert!(retained.data == h.data && retained.chain == h.chain);
+                let cursor = &retained.data["cursor"];
+                let replay = admit(&mut store, &d, "run", h.run.request)?;
+                assert_eq!(replay["replayed"], true);
+                assert_eq!(replay["current"], cursor["current"]);
+                let shown = read(&mut store, &d, "run", true)?;
+                let index = usize::from(fired.is_some());
+                let outputs = shown["outputs"].as_array().context("missing outputs")?;
+                assert_eq!(outputs.len(), index + 1);
+                assert!(outputs[0]["value"] == *result);
+                let work = store.0.prepare("SELECT 1 FROM pending")?.exists([])?;
+                assert_eq!(work, !past);
+                if !past {
+                    assert_eq!(cursor["current"]["stepIndex"], index + 1);
+                    assert!(shown["terminal"].is_null());
+                    continue;
+                }
+
+                let (step, invocation, disposition, code) = if fired.is_some() {
+                    assert_eq!(outputs[1]["value"]["firedAt"], json!(fired));
+                    (
+                        "wait",
+                        Value::Null,
+                        "TIMER_SUCCESSOR_FAILED",
+                        "workflow-timer-successor-failed",
+                    )
+                } else {
+                    (
+                        "capture",
+                        json!("COMPLETED"),
+                        "ACTIVITY_SUCCESSOR_FAILED",
+                        "workflow-activity-successor-failed",
+                    )
+                };
+                let activation = &before.data["cursor"]["continuationId"];
+                assert_eq!(&cursor["continuationId"], activation);
+                assert_eq!(cursor["disposition"], disposition);
+                assert_eq!(
+                    cursor["current"],
+                    json!({"status":"FAILED","runStatus":"FAILED","invocationStatus":invocation,
+                        "stepId":step,"stepIndex":index})
+                );
+                // The step that could not start left nothing behind.
+                let invocations = retained.data["invocations"].as_array();
+                assert_eq!(invocations.map(Vec::len), Some(1));
+                let kept = &retained.data["timer"];
+                assert_eq!(kept["timerId"], before.data["timer"]["timerId"]);
+                assert_eq!(kept["firedAtUnixMs"], json!(fired));
+                let next = &retained.data["definition"]["steps"][index + 1]["id"];
+                assert_eq!(
+                    shown["terminal"],
+                    json!({"type":"failed","error":{"name":"WorkflowError","code":code,
+                        "message":"Cannot materialize successor.","details":{"stepId":next}}})
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_fire_that_does_not_commit_cannot_fail_the_run() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let first = activity("capture", json!({"kind":"literal","value":null}));
+        let steps = json!([first, timer("wait", 5), timer("again", codec::MAX)]);
+        let d = planned(steps)?;
+        let (mut store, active) = admitted(root.path(), &d, Value::Null)?;
+        let waiting = complete(&mut store, &d, active.row.epoch, &json!("ok"))?;
+        let mut peer = connect(root.path(), &d)?;
+        let lock = peer.0.transaction()?;
+        assert_eq!(checked(&lock, &d, "run")?.chain, waiting.chain);
+        let error = fire(&mut store, &d, 8).err();
+        assert_busy_abort(error.context("fired past a reader")?);
+        drop(lock);
+        let retained = checked(&store.0, &d, "run")?;
+        assert_eq!(retained.status(), "WAITING");
+        assert_eq!(retained.chain, waiting.chain);
+        fire(&mut store, &d, 8)?;
+        assert_eq!(checked(&store.0, &d, "run")?.status(), "FAILED");
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_selected_output_aborts_the_fire() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (d, mut store, active) = active_store(root.path())?;
+        let waiting = complete(&mut store, &d, active.row.epoch, &json!("ok"))?;
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        let mut lost = checked(&tx, &d, "run")?;
+        lost.run.outputs.clear();
+        let result = lost.publish(&tx, Change::Fire, &[], active.row.epoch, 2003);
+        assert_eq!(result.unwrap_err().to_string(), "missing step output");
+        drop(tx);
+        assert_eq!(checked(&store.0, &d, "run")?.chain, waiting.chain);
+        assert_eq!(fire(&mut store, &d, 2003)?.status(), "READY");
+        Ok(())
+    }
+
+    #[test]
+    fn an_impossible_first_step_is_refused_before_admission() -> Result<()> {
+        let request = activity("verify", json!({"kind":"workflow-input"}));
+        for (first, input) in [
+            (request, json!("x".repeat(983_040))),
+            (timer("wait", codec::MAX), Value::Null),
+        ] {
+            let root = tempfile::tempdir()?;
+            let d = planned(json!([first]))?;
+            initialize(root.path(), &d.id, None)?;
+            let mut store = connect(root.path(), &d)?;
+            let request = d.request("run", "check", input)?;
+            let error = admit(&mut store, &d, "run", request).unwrap_err();
+            assert_eq!(error.to_string(), "impossible first step");
+            assert!(!store.0.prepare("SELECT 1 FROM runs")?.exists([])?);
+            assert_eq!(Authority::read(&store.0, &d.id)?.row.epoch, 0);
         }
         Ok(())
     }

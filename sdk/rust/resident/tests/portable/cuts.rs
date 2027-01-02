@@ -1573,6 +1573,64 @@ fn takeover_rechecks_the_completed_capture_when_its_timer_overflowed() -> Result
 
 #[test]
 #[ignore = "requires the hosted native witness"]
+fn a_step_that_can_never_start_ends_its_run_and_not_the_worker() -> Result<()> {
+    let wait = json!({"id":"wait","kind":"timer","delayMs":1});
+    let again = json!({"id":"again","kind":"timer","delayMs":9_007_199_254_740_991_u64});
+    let large = json!({"kind":"literal","value":"x".repeat(983_040)});
+    let verify = json!({"id":"verify","kind":"activity","activity":"verify","input":large});
+    for (rest, disposition) in [
+        (vec![&verify], "ACTIVITY_SUCCESSOR_FAILED"),
+        (vec![&wait, &again], "TIMER_SUCCESSOR_FAILED"),
+        (vec![&wait, &verify], "TIMER_SUCCESSOR_FAILED"),
+    ] {
+        let t = Trial::planned(ENGINE, |steps| {
+            steps.truncate(1);
+            steps.extend(rest.iter().copied().cloned());
+        })?;
+        let root = t.root("impossible")?;
+        t.start(&root)?;
+        let owner = t.worker(&root, None, None)?;
+        wait_for(&t, &root, "FAILED")?;
+        // The failed run must not hold up any other in the same store.
+        doc(&mut t.submit(&root, "other"))?;
+        wait_for_run(&t, &root, "other", "FAILED")?;
+        t.drain(&root, owner, 2)?;
+
+        let failed = t.read(&root)?;
+        let other = &failed["runs"][1];
+        assert_eq!(other["attempts"][0]["status"], "COMPLETED");
+        let run = &failed["runs"][0];
+        assert_eq!(run["head"], 3 + rest.len());
+        assert_eq!(run["cursor"]["disposition"], disposition);
+        assert_eq!(run["outputs"].as_array().unwrap().len(), rest.len());
+        assert_eq!(run["invocations"].as_array().unwrap().len(), 1);
+        assert_eq!(failed["work"], json!([]));
+        let output = t.output(&root)?;
+        assert_eq!(output["snapshot"]["status"], "FAILED");
+        ensure!(output["outputs"] == run["outputs"]);
+        let next = &rest[rest.len() - 1]["id"];
+        assert_eq!(&output["terminal"]["error"]["details"]["stepId"], next);
+
+        let db = rusqlite::Connection::open_with_flags(
+            root.join("portable-rust/ledger"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let query = "SELECT transcript FROM events WHERE name='run' AND seq=4";
+        let bytes: Vec<u8> = db.query_row(query, [], |r| r.get(0))?;
+        drop(db);
+        let result = json!({"bytes":6,"path":t.input,"sha256":sha(b"alpha\n")});
+        t.verify(&root, run, &bytes, Some(result))?;
+        assert_eq!(t.start(&root)?["current"]["status"], "FAILED");
+        let owner = t.worker_at(&root, None, None, 3)?;
+        t.drain(&root, owner, 3)?;
+        ensure!(t.read(&root)?["runs"] == failed["runs"]);
+        ensure!(t.output(&root)? == output);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the hosted native witness"]
 fn takeover_requires_the_pause_and_a_fire_on_the_first_turn() -> Result<()> {
     let t = Trial::new()?;
     let root = t.root("missed-fire")?;

@@ -26,6 +26,29 @@ fence, kills the owner after settlement and checks takeover with intact
 and damaged stores. Missing or altered evidence must prevent disclosure
 and takeover. An initial timer still has to fit before admission.
 
+## Any step before one that can never start
+
+The same rule covers a timer that has fired and a request that is too
+large. The next step can never start if its due time is over
+9,007,199,254,740,991 or its canonical `{input,caller}` is over 983,040
+bytes. Exactly at either limit it starts.
+
+| Succeeded | Cursor | Error code |
+| --- | --- | --- |
+| Activity | `ACTIVITY_SUCCESSOR_FAILED` | `workflow-activity-successor-failed` |
+| Timer | `TIMER_SUCCESSOR_FAILED` | `workflow-timer-successor-failed` |
+
+A timer keeps its output and `firedAtUnixMs`, and `invocationStatus` is
+null, as it is while the timer waits. The ledger tests check both sides
+of each limit and replay on a new connection, with an oversized value in
+every plan that no step selects. They also check that a busy commit or a
+missing output leaves the timer waiting, and that an impossible first
+step is never admitted. A worker always takes the earliest due timer
+first, so one that could never commit would stop every run in the store.
+The [hosted test](cuts.rs) therefore requires the same worker to dispatch
+another run afterwards and then drain. The reader, the verifier, `output`
+and a second worker must all accept the failed run.
+
 ## Guard timing and delivery cuts
 
 Trace [the guard](../../src/native/guard/portable.rs) against the
