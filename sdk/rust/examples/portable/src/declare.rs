@@ -112,7 +112,11 @@ fn replace(contract: Value, changes: &str) -> Result<String, serde_json::Error> 
     // Both are objects. Join their members inside one pair of braces.
     let kept = Value::from(kept).to_string();
     let changes = changes.trim();
-    Ok(format!("{}{comma}{}", &kept[..kept.len() - 1], &changes[1..]))
+    Ok(format!(
+        "{}{comma}{}",
+        &kept[..kept.len() - 1],
+        &changes[1..]
+    ))
 }
 
 fn declare() -> Result<String, Box<dyn Error>> {

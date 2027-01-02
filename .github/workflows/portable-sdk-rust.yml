@@ -46,12 +46,12 @@ jobs:
           git archive "$CANDIDATE_SHA" sdk/rust | tar -x -C "$RUNNER_TEMP/source"
           echo "EXAMPLE=$RUNNER_TEMP/source/sdk/rust/examples/portable" >> "$GITHUB_ENV"
       - name: Build both programs twice from the lock, once as the guide says
+        id: build
         shell: bash
         run: |
           cd "$EXAMPLE"
           grep -Fx "channel = \"$RUSTUP_TOOLCHAIN\"" rust-toolchain.toml
           rustc --version --verbose
-          cargo fmt --check
           cargo fetch --locked
           cargo build --locked --offline --release --target-dir "$RUNNER_TEMP/recorded"
           # Run the guide's first shell block. Its last command prints a descriptor.
@@ -65,12 +65,19 @@ jobs:
             echo "$program: $(cat "$RUNNER_TEMP/$program.sha256")" | tee -a "$GITHUB_STEP_SUMMARY"
           done
           echo "Cargo.lock: $(sha256sum < Cargo.lock | cut -d' ' -f1)" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Lint the example and test its declaration program
+      - name: Run the SDK kit on both programs
+        shell: bash
         run: |
-          cd "$EXAMPLE"
-          cargo clippy --locked --offline --all-targets -- -D warnings
-          cargo test --locked --offline --release
+          python3 -ISB conformance/v1/sdk/kit.py check --sdk rust \
+            --suite-sha256 "$(cat conformance/v1/sdk/suite.sha256)" \
+            --compiler "$RUNNER_TEMP/programs/declare" \
+            --compiler-sha256 "$(cat "$RUNNER_TEMP/declare.sha256")" \
+            --handler "$RUNNER_TEMP/programs/handler" \
+            --handler-sha256 "$(cat "$RUNNER_TEMP/handler.sha256")" | tee "$RUNNER_TEMP/results"
+          grep -Fx 'ok 191 cases; 0 mutants' "$RUNNER_TEMP/results"
+          sed 's/^/    /' "$RUNNER_TEMP/results" >> "$GITHUB_STEP_SUMMARY"
       - name: Check that neither program contains the resident
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         run: |
           crates() {
@@ -101,17 +108,22 @@ jobs:
             # Allow only the C library and the compiler's unwinder.
             absent -v -E '\[(libc|libm|libgcc_s|ld-linux-x86-64)\.so\.[0-9]+\]' "$RUNNER_TEMP/libraries"
           done
-      - name: Run the SDK kit on both programs
-        shell: bash
+      - name: Test the declaration program
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          python3 -ISB conformance/v1/sdk/kit.py check --sdk rust \
-            --suite-sha256 "$(cat conformance/v1/sdk/suite.sha256)" \
-            --compiler "$RUNNER_TEMP/programs/declare" \
-            --compiler-sha256 "$(cat "$RUNNER_TEMP/declare.sha256")" \
-            --handler "$RUNNER_TEMP/programs/handler" \
-            --handler-sha256 "$(cat "$RUNNER_TEMP/handler.sha256")" | tee "$RUNNER_TEMP/results"
-          grep -Fx 'ok 191 cases; 0 mutants' "$RUNNER_TEMP/results"
-          sed 's/^/    /' "$RUNNER_TEMP/results" >> "$GITHUB_STEP_SUMMARY"
+          cd "$EXAMPLE"
+          cargo test --locked --offline --release
+      # Last, so that style never hides a result. Either still fails the job.
+      - name: Lint the example
+        if: ${{ !cancelled() }}
+        run: |
+          cd "$EXAMPLE"
+          cargo clippy --locked --offline --all-targets -- -D warnings
+      - name: Check the example's formatting
+        if: ${{ !cancelled() }}
+        run: |
+          cd "$EXAMPLE"
+          cargo fmt --check
 
   cargo-path:
     name: existing Cargo consumer, transcripts and identities
