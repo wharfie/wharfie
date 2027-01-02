@@ -20,7 +20,9 @@ The normal path returns immediately. Keep the handler in its own executable.
 Use a single-threaded, single-slot worker with exclusive ownership of its
 child tree. Do not copy the `Handle`, fork unrelated children or install
 another waiter. Preparation sets `SIGCHLD` to default, ignores `SIGPIPE`
-and makes the owner a subreaper for the lifetime of the process.
+and makes the owner a subreaper for the lifetime of the process. The worker
+handles its own shutdown signals; the library leaves them alone. The guard
+ignores them, so allow it 66 s after a release before sending `SIGKILL`.
 
 1. Use [stage admission](../stage/README.md#admission) and check
    `guard.settings()?` before acquisition. The only activity setting is
@@ -111,6 +113,14 @@ acknowledgement, **before** preparation. No fixture marker proves a commit.
   mode and witness setting, new process group, private 0700 cwd, umask 077,
   blocking pipes on 0/1 and null stderr. The guard independently supervises
   through owner death. It never opens the ledger.
+  A shutdown can signal every process of a service at once. From before `R`
+  the guard ignores `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGTERM`, `SIGUSR1` and
+  `SIGUSR2`, so running work can still finish, or be stopped by the original
+  deadline when the owner is gone. Ignored signals survive exec. Just before
+  entering the image the child therefore resets **every** signal except KILL
+  and STOP to its default and empties the mask. The handler starts the same
+  way whatever the guard, the worker or the worker's own parent had set. The
+  guard does not shield the handler: a signal sent to it has its usual effect.
   The guard and its child share the position of the sealed image (guard fd 6).
   The guard sets it to zero before fork. The child sets it to one immediately
   before `execveat`, and back to zero if that call returns. Cleanup may remove
@@ -162,15 +172,22 @@ acknowledgement, **before** preparation. No fixture marker proves a commit.
   Verify that name against the pin **before** clearing contents and again
   before `rmdir`. Never `rmdir` the public name. On mismatch try to restore
   the detached entry without replacement and refuse cleanup credit. Require
-  zero links on the original and absence of both names. Entry names are raw
-  bytes, never decoded. An application can leave subdirectories without
-  owner access, such as mode 0500 or 0000. Pin each one with
-  `O_PATH|O_DIRECTORY|O_NOFOLLOW`, require our own directory on its parent's
-  filesystem, and restore only the missing owner bits through that pin. A
-  refusal can leave these bits restored. Scratch itself must still have
-  exact mode 0700. The owner rechecks the original pin and public name. The
-  published `frames` name stays stable through capture and unlink, including
-  the [driver's checks](../../../conformance/v1/driver/private_facts.py).
+  zero links on the original and absence of both names.
+  Clearing takes two passes over the detached tree. The first only checks:
+  every entry, the limits below and the deadline. Only if the whole tree
+  qualifies does the second pass delete, repeating each check as it goes.
+  Both share the one shutdown deadline. Entry names are raw bytes, never
+  decoded. Open each entry with `openat2(RESOLVE_NO_XDEV)` and
+  `O_PATH|O_DIRECTORY|O_NOFOLLOW`. The kernel then refuses any mount, on a
+  file or a directory, including a bind mount of the same filesystem that
+  `st_dev` cannot reveal. Without `openat2` every entry is refused.
+  An application can leave subdirectories without owner access, such as mode
+  0500 or 0000. Require our own directory on its parent's filesystem, and
+  restore only the missing owner bits through the pin. A refusal can leave
+  these bits restored, but in the first pass it deletes nothing. Scratch
+  itself must still have exact mode 0700. The owner rechecks the original
+  pin and public name. The published `frames` name stays stable through
+  capture and unlink, including the [driver's checks](../../../conformance/v1/driver/private_facts.py).
   This requires exclusive control of the private spool: no competing writer
   may enumerate and mutate unpublished names, the detached tree, `frames`
   or its parent during removal. Linux has no inode-conditional `rmdir`.
@@ -236,11 +253,11 @@ or private transcripts are checked in or uploaded.
 | --- | --- |
 | [verify.py](verify.py) | Compare the returned terminal and all three digests. Reject malformed anchors, noncanonical starts, mismatched terminal attempts and missing exit facts before classifying foreign starts. Check failure shapes, exact log and raw limits. |
 | [live.py](live.py) | Locked external [handler](../../../conformance/v1/driver/witness.go), capture, verify, large start, all 21 linked variants on both builds, including pressure, one-write request pairs and no effects. |
-| [cuts.py](cuts.py) | Preclaim abort and replacement, sealed launch, death at delivery cuts, real capture arm ignored vs consumed, nested scratch cleanup, withheld exit and three real 60 s watchdogs (live, dead, delayed send and fork). |
-| [boundaries.py](boundaries.py) | Queued and late grants, empty pipe at expiry, over-wide bracket, scratch refill between fork and exec or before an exec that returns, setup under umask `0777`, substitutions through removal, incomplete join, failed group setup, interrupted escalation and evidence retention. [Scratch handlers](fixtures/scratch.go) exit 121 after writing, or leave raw names, inaccessible directories and outside links. |
+| [cuts.py](cuts.py) | Preclaim abort and replacement, sealed launch, death at delivery cuts, real capture arm ignored vs consumed, nested scratch cleanup, withheld exit and four real 60 s watchdogs: live owner, dead owner, delayed send and fork, and every process signalled. In the last, TERM kills the owner, the held leader and helper ignore it, and the guard must still kill and reap both by the original deadline. |
+| [boundaries.py](boundaries.py) | Queued and late grants, empty pipe at expiry, over-wide bracket, scratch refill between fork and exec, before an exec that returns or before a SIGKILL of the parked child, setup under umask `0777`, substitutions through removal, a link swapped in before the pin or between pin and chmod, both sides of each scratch limit, bind mounts on a directory and a file, all six shutdown signals to worker, guard and handler during normal work, incomplete join, failed group setup, interrupted escalation and evidence retention. [Scratch handlers](fixtures/scratch.go) exit 121 after writing, finish after the signals, or leave raw names, inaccessible directories, outside links, or trees at and just past a limit. The mount control needs `sudo` and fails without it. |
 | [limits.py](limits.py) | Held-open request alone, terminal hang, blocked start, header write during a parked read, five full-size logs and raw exhaustion, one byte short and exact fit. [Additional senders](fixtures/control.go) are separate from the driver witness. |
 | [reaping.py](reaping.py) | Delayed terminal read and zero exit, queued suffix past shutdown, late waits, missing EOF, changed evidence, guard death, pending helper with live and dead owner. For [129 live helpers](fixtures/children.c), independently time the guard's first `waitid` return showing leader exit through `ECHILD` and group disappearance within five seconds, including a held first exit. |
-| [missing.py](missing.py) | Take away one guard per disposable build. Each corresponding control must object, for its stated reason: late joins and group probes, the reserved second, adoption on abort, handler signals, the owner's `SIGCHLD` reset, exec evidence in both directions, raw names, restored modes and no-follow pins. |
+| [missing.py](missing.py) | Take away one guard per disposable build. Each corresponding control must object, for its stated reason: late joins and group probes, the reserved second, adoption on abort, handler signals (each the guard sets and those only inherited), the guard's own survival with a live and a dead owner, the owner's `SIGCHLD` reset, exec evidence in both directions, raw names, restored modes, no-follow pins in each pass, chmod by pin, mount refusal, the checking pass, and each limit off by one either way. |
 
 The standalone worker probe supplies the complete fixture body on stdin
 without an epoch. The driver matches its digest to the sealed start. Return
@@ -259,15 +276,20 @@ before group KILL and the first consuming wait. If every peek after TERM is
 interrupted, require the direct KILL and `ECHILD` within the reserved final
 second. An extra child reaped by the owner, before or after release, a late
 join or a recorder suffix following an otherwise valid terminal must block
-cleanup even with matching counts and digests. Start one owner with SIGPIPE,
-SIGTERM and SIGCHLD blocked and ignored. Preparation must restore default
-SIGCHLD, and every handler exec must have an empty signal mask and default
-dispositions for all three. The fault copies run only in the probe.
+cleanup even with matching counts and digests. Start one owner with every
+catchable signal ignored, including the two glibc reserves, and all but
+SIGTRAP blocked. Preparation must restore default SIGCHLD. Every handler
+exec in every control must have an empty signal mask and nothing ignored.
+The fault copies run only in the probe.
 
 This requires procfs, `openat2`, `renameat2(RENAME_NOREPLACE)`, executable memfds, seals, `close_range`,
 user xattrs and local filesystem sync. Trusted handlers must stay in their
-group. Scratch traversal never follows links and is bounded to 32 levels
-and 4,096 entries. A descheduled process or blocked kernel operation can
+group. Scratch traversal never follows links and is bounded to 32 levels,
+counting scratch itself, and 4,096 entries in the whole tree. **A handler that
+leaves more than that, or any mount, blocks its own otherwise valid
+completion**: nothing is deleted, no evidence is verified, and the attempt
+stays uncertain. Handlers must clean up large scratch trees themselves.
+A descheduled process or blocked kernel operation can
 miss a deadline; failed confirmation blocks settlement. The probes cover
 physical behavior only. Public commands, store layout, dispatch fencing,
 timer replay, recovery, committed verification and full driver runs belong

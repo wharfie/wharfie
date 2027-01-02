@@ -43,11 +43,13 @@ func entries(n int) {
 	}
 }
 
-// A chain of n directories below scratch, with a file beside each.
+// A chain of n directories below scratch, with a file beside each. A new name
+// every time: ext4 lists a small directory by name hash, so equal names would
+// put the file on the same side of the directory at every level.
 func levels(n int) {
 	dir := "."
 	for i := 0; i < n; i++ {
-		check(syscall.Mknod(filepath.Join(dir, "f"), syscall.S_IFREG|0o600, 0) == nil)
+		check(syscall.Mknod(filepath.Join(dir, "f"+strconv.Itoa(i)), syscall.S_IFREG|0o600, 0) == nil)
 		dir = filepath.Join(dir, "d")
 		check(os.Mkdir(dir, 0o700) == nil)
 	}

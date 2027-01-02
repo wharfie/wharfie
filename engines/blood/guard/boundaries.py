@@ -656,7 +656,7 @@ def bounded(options, kind, count):
         expected = {"nested", *(str(i) if i % 2 else f"nested/{i}" for i in range(1, count))}
     else:
         chain = ["/".join("d"*i) for i in range(1, count+1)]
-        expected = {"f", *chain, *(f"{name}/f" for name in chain[:-1])}
+        expected = {"f0", *chain, *(f"{name}/f{i}" for i, name in enumerate(chain[:-1], 1))}
     with trial(options, f"{kind}-{count}") as (t, files):
         start = make_start(t.ids, t.path)
         cmd = launch(t, start, audit=files)
