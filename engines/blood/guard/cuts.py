@@ -55,10 +55,12 @@ def broadcast(obs, guard, targets):
     def deliver(task, sig):
         if sig:
             delivered.add((thread_group(task), sig))
-        elif task == guard:
-            require(task not in obs.exiting, "guard-survival")
+        elif task == guard and task not in obs.exiting:
             outlived.update(delivered)
+        # Resume before objecting. No signal, not even KILL, can wake a task
+        # stopped inside its own exit, so cleanup could never reap it.
         resume(task, sig)
+        require(task != guard or task not in obs.exiting, "guard-survival")
 
     obs.proceed = deliver
     try:
