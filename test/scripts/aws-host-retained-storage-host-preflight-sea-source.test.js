@@ -9,6 +9,7 @@ import { Header } from 'tar';
 import {
   AWS_RETAINED_STORAGE_HOST_PREFLIGHT_SEA_SOURCE_ARCHIVE_FORMAT,
   AWS_RETAINED_STORAGE_HOST_PREFLIGHT_SEA_SOURCE_MAX_ARCHIVE_BYTES,
+  AWS_RETAINED_STORAGE_HOST_PREFLIGHT_SEA_SOURCE_MAX_EXPANDED_BYTES as expanded,
   AWS_RETAINED_STORAGE_HOST_PREFLIGHT_SEA_SOURCE_MAX_FILE_BYTES,
   createAwsRetainedStorageHostPreflightSeaSourceSnapshotForTest,
 } from '../../scripts/aws-host-retained-storage-host-preflight-sea-source.js';
@@ -99,6 +100,28 @@ function requiredArchiveEntries() {
 /** @returns {Buffer} */
 function createValidArchive() {
   return createRawTar(requiredArchiveEntries());
+}
+
+/**
+ * @param {number} bytes - Total regular-file content including required files.
+ * @returns {ReturnType<typeof createGitHarness>} Matching Git tree and tar.
+ */
+function contentBudget(bytes) {
+  const entries = requiredArchiveEntries();
+  let left = bytes;
+  for (const entry of entries) {
+    left -= Buffer.byteLength(entry.content || '');
+  }
+  const part = Buffer.alloc(2 * 1024 * 1024);
+  while (left > 0) {
+    const content = part.subarray(0, Math.min(left, part.length));
+    entries.push({ path: `part-${entries.length}`, type: 'File', content });
+    left -= content.length;
+  }
+  const archive = createRawTar(entries);
+  expect(archive.length).toBeLessThan(40 * 1024 * 1024);
+  const treeOutput = createGitTreeOutput(entries);
+  return createGitHarness(archive, { treeOutput });
 }
 
 /** @param {Buffer | string} content @param {'sha1'|'sha256'} [objectFormat] @returns {string} */
@@ -658,23 +681,6 @@ describe('AWS retained-storage host-preflight SEA source snapshot', () => {
         ]),
       /file exceeds its byte limit/i,
     ],
-    [
-      'oversized expanded tree',
-      () => {
-        // Fill the 36 MiB content budget with individually valid files.
-        // Required files push it over, while the tar still fits in 40 MiB.
-        const content = Buffer.alloc(2 * 1024 * 1024);
-        return createRawTar([
-          ...requiredArchiveEntries(),
-          ...Array.from({ length: 18 }, (_, index) => ({
-            path: `part-${index}`,
-            type: /** @type {const} */ ('File'),
-            content,
-          })),
-        ]);
-      },
-      /expanded byte limit/i,
-    ],
   ])(
     'rejects a structurally unsafe %s archive without materializing it',
     async (_label, createArchive, expectedError) => {
@@ -691,6 +697,46 @@ describe('AWS retained-storage host-preflight SEA source snapshot', () => {
       expect(await listOwnedTempRoots()).toEqual(before);
     },
   );
+
+  it('materializes exactly 38 MiB of verified source within the existing tar budget', async () => {
+    const limit = 38 * 1024 * 1024;
+    const tar =
+      AWS_RETAINED_STORAGE_HOST_PREFLIGHT_SEA_SOURCE_MAX_ARCHIVE_BYTES;
+    expect(expanded).toBe(limit);
+    expect(tar).toBe(40 * 1024 * 1024);
+    const before = await listOwnedTempRoots();
+    const { gitPort } = contentBudget(limit);
+    const snapshot =
+      await createAwsRetainedStorageHostPreflightSeaSourceSnapshotForTest({
+        sourceCommit: SOURCE_COMMIT,
+        gitPort,
+      });
+    try {
+      expect(snapshot.archive.size).toBeGreaterThan(limit);
+      const paths = await fsp.readdir(snapshot.root, { recursive: true });
+      let total = 0;
+      for (const name of paths) {
+        const stat = await fsp.stat(path.join(snapshot.root, name));
+        if (stat.isFile()) total += stat.size;
+      }
+      expect(total).toBe(limit);
+    } finally {
+      await snapshot.close();
+    }
+    expect(await listOwnedTempRoots()).toEqual(before);
+  });
+
+  it('rejects one byte over 38 MiB even when the tree matches and the tar fits', async () => {
+    const before = await listOwnedTempRoots();
+    const { gitPort } = contentBudget(38 * 1024 * 1024 + 1);
+    await expect(
+      createAwsRetainedStorageHostPreflightSeaSourceSnapshotForTest({
+        sourceCommit: SOURCE_COMMIT,
+        gitPort,
+      }),
+    ).rejects.toThrow(/expanded byte limit/i);
+    expect(await listOwnedTempRoots()).toEqual(before);
+  });
 
   it('rejects oversized archive bytes and incomplete required closure', async () => {
     for (const archive of [

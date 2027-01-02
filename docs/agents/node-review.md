@@ -80,5 +80,5 @@ Check the [CI trust boundary](../guides/development-validation.md#portable-guard
 The [guardrail lane](../../.github/workflows/portable-contract.yml) also
 reports exact whole-tree snapshot headroom. Keep compilers, downloaded
 SQLite, SDKs, caches, binaries and generated fixtures outside Git. Budget
-an explicit format/limit review and boundary tests before reaching 36 MiB
+an explicit format/limit review and boundary tests before reaching 38 MiB
 expanded, 40 MiB tar, 2 MiB/file or 4,096 entries including directories.

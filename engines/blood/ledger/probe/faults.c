@@ -2,6 +2,7 @@
 // probe links this file. Report only syscall/SQLite outcomes over a private fd.
 #define _GNU_SOURCE
 #include "sqlite3.h"
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -44,7 +45,8 @@ static int before_delete(const char *path) {
 
 int __real_main(int, char **, char **);
 int __wrap_main(int argc, char **argv, char **envp) {
-    if (!fault("rewrite") && !fault("rewrite-spill") && !fault("rewrite-more") && !fault("spill-only"))
+    if (!fault("rewrite") && !fault("rewrite-spill") && !fault("rewrite-more") &&
+        !fault("spill-only"))
         return __real_main(argc, argv, envp);
     char *path = sqlite3_mprintf("%s/blood.sqlite3", getenv("WHARFIE_DATA_ROOT"));
     sqlite3 *db = NULL;
@@ -53,9 +55,11 @@ int __wrap_main(int argc, char **argv, char **envp) {
         sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, NULL) ||
         sqlite3_exec(db, "PRAGMA synchronous=FULL; BEGIN IMMEDIATE", NULL, NULL, NULL)) _exit(73);
     if (!fault("rewrite") && sqlite3_exec(db, "UPDATE authority SET state='FROZEN'", NULL, NULL, NULL)) _exit(74);
-    if ((fault("rewrite-spill") || fault("spill-only")) &&
-        (sqlite3_db_cacheflush(db) ||
-         sqlite3_exec(db, "UPDATE binding SET schema_id='blood.m1.2'", NULL, NULL, NULL))) _exit(74);
+    if (fault("rewrite-spill") || fault("spill-only")) {
+        const char *sql = fault("spill-only") ? "UPDATE binding SET schema_id='pending'"
+                                             : "UPDATE binding SET schema_id='blood.m1.2'";
+        if (sqlite3_db_cacheflush(db) || sqlite3_exec(db, sql, NULL, NULL, NULL)) _exit(74);
+    }
     if (fault("spill-only")) {
         pause_at('K'); // synced authority, unsynced suffix, no page 1
         _exit(76);
@@ -63,6 +67,19 @@ int __wrap_main(int argc, char **argv, char **envp) {
     if (v->xSetSystemCall(v, "unlink", (sqlite3_syscall_ptr)before_delete)) _exit(75);
     sqlite3_exec(db, "PRAGMA user_version=2; COMMIT", NULL, NULL, NULL);
     _exit(76);
+}
+
+// Start takes independent storage slots for preflight, initialize, open.
+// Let the driver change the store after mapping and detect a late refusal.
+uint64_t __real_wf_dir_claim(void);
+uint64_t __wrap_wf_dir_claim(void) {
+    static int scopes;
+    uint64_t key = __real_wf_dir_claim();
+    if (key && fault("initialize")) {
+        if (++scopes == 2) pause_at('I');
+        if (scopes > 2) report('O');
+    }
+    return key;
 }
 
 // Observe actual lock results and stop after the first real monotonic wait.
@@ -110,6 +127,41 @@ int __wrap_wf_dir_open(int dir, const char *path, size_t n, int flags, int mode,
     return fd;
 }
 
+// A commit and the next writer's link can put one name in a stream twice.
+// Repeat the actual entry; every lookup of it still reaches the kernel.
+const char *__real_wf_dir_next(DIR *, int *);
+const char *__wrap_wf_dir_next(DIR *stream, int *error) {
+    static const char journal[] = "blood.sqlite3-journal";
+    static int again, seen;
+    if (again) {
+        again = 0;
+        *error = 0;
+        return journal;
+    }
+    const char *name = __real_wf_dir_next(stream, error);
+    if (fault("repeat") && name && !strcmp(name, journal)) {
+        again = 1;
+        if (!seen++) report('D');
+    }
+    return name;
+}
+
+// Stop after the raw scope check has returned the directory lock, before
+// SQLite resolves the path. Or fail there with every name still intact.
+sqlite3 *__real_wf_db_open(const char *, size_t, int, int *);
+sqlite3 *__wrap_wf_db_open(const char *path, size_t n, int flags, int *rc) {
+    static int seen;
+    if (strcmp(path, ":memory:") && !seen && (fault("open-path") || fault("open-error"))) {
+        seen = 1;
+        pause_at('M');
+        if (fault("open-error")) {
+            *rc = SQLITE_CANTOPEN;
+            return NULL;
+        }
+    }
+    return __real_wf_db_open(path, n, flags, rc);
+}
+
 int __real_wf_dir_link(int, const char *, size_t, int, const char *, int);
 int __wrap_wf_dir_link(int from, const char *path, size_t n, int to, const char *name, int flags) {
     int rc = __real_wf_dir_link(from, path, n, to, name, flags);
@@ -119,6 +171,13 @@ int __wrap_wf_dir_link(int from, const char *path, size_t n, int to, const char 
 
 ssize_t __real_pread(int, void *, size_t, off_t);
 ssize_t __wrap_pread(int fd, void *dst, size_t n, off_t at) {
+    if (fault("journal-deadline") && n == 28 && !at) {
+        ssize_t got = __real_pread(fd, dst, n, at);
+        if (got != 28 || memcmp(dst, "\xd9\xd5\x05\xf9\x20\xa1\x63\xd7", 8)) _exit(85);
+        pause_at('H');
+        resumed = 1;
+        return got;
+    }
     if ((fault("short") || fault("short-eof") || fault("short-error")) && at + n == 8192) {
         // Split across both the header and the page boundary. The driver
         // requires each next call to request exactly the remaining span.
