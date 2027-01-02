@@ -8,6 +8,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import signal
@@ -213,27 +214,39 @@ class Fixture:
         self.receipt(out, replayed, name=name, workflow=workflow)
 
 
+def outline(calls):
+    # Syscall names, lock types and access modes only. Drop every quoted
+    # argument: buffers can hold rows, sessions or arbitrary page bytes.
+    bare = (s.partition('"')[0] + " " + s.rpartition('"')[2] if '"' in s else s for s in calls)
+    return [" ".join(re.findall(r"[a-z]+[0-9]*(?=\()|F_[A-Z]+|O_(?:RDONLY|RDWR|WRONLY|CREAT|TMPFILE)", s))
+            + (" journal" if DB + "-journal" in s else "") for s in bare]
+
+
 def assert_prefix(root, calls, *, recovery, verified=False, hot=False):
     # Require the raw read and close before any SQLite handle or lock. A
     # read-only SQLite open might touch the journal too, so count all opens.
-    db = f"<{root / DB}>"
+    # Match SQLite's whole journal name: a trial's own root can end the same way.
+    db, hot_name = f"<{root / DB}>", DB + "-journal"
     opens = [i for i, s in enumerate(calls) if " open" in s and db in s]
-    assert len(opens) == 1 + int(recovery or verified) + int(recovery or hot), "unexpected main-file opens"
+    assert len(opens) == 1 + int(recovery or verified) + int(recovery or hot), ("main-file opens", outline(calls))
     first = opens[0]
-    assert "openat2(" in calls[first] and "O_RDONLY" in calls[first]
+    assert "openat2(" in calls[first] and "O_RDONLY" in calls[first], ("raw open", outline(calls))
     prefix = calls[:opens[1]] if len(opens) > 1 else calls
-    assert not any("O_RDWR" in s or "O_WRONLY" in s or "O_CREAT" in s for s in prefix)
-    assert not any("F_SETLK" in s or (" open" in s and "-journal" in s) for s in prefix)
+    assert not any("O_RDWR" in s or "O_WRONLY" in s or "O_CREAT" in s for s in prefix), ("raw access", outline(prefix))
+    assert not any("F_SETLK" in s or (" open" in s and hot_name in s) for s in prefix), ("raw lock", outline(prefix))
     reads = [s for s in prefix if "pread64(" in s and db in s]
-    assert len(reads) == 2 and reads[0].endswith("8192, 0) = 8192") and reads[1].endswith("1, 86015) = 1")
-    assert any("close(" in s and db in s and s.endswith(" = 0") for s in prefix[first + 1:])
+    assert (len(reads) == 2 and reads[0].endswith("8192, 0) = 8192") and reads[1].endswith("1, 86015) = 1")), \
+        ("raw reads", outline(prefix))
+    assert any("close(" in s and db in s and s.endswith(" = 0") for s in prefix[first + 1:]), ("raw close", outline(prefix))
     if recovery or hot:
         proof = calls[opens[1]:opens[2] if recovery else len(calls)]
-        assert "O_RDONLY" in proof[0] and not any("O_RDWR" in s or "O_CREAT" in s for s in proof)
+        assert "O_RDONLY" in proof[0] and not any("O_RDWR" in s or "O_CREAT" in s for s in proof), \
+            ("proof access", outline(proof))
         locked = next(i for i, s in enumerate(proof) if db in s and "F_RDLCK" in s and "F_SETLK" in s)
-        journal = next(i for i, s in enumerate(proof) if "-journal" in s and "pread64(" in s)
-        assert locked < journal and any(db in s and "close(" in s for s in proof[journal + 1:])
-        assert not any("F_WRLCK" in s and "F_SETLK" in s or "unlink(" in s for s in proof)
+        journal = next(i for i, s in enumerate(proof) if f"{hot_name}>" in s and "pread64(" in s)
+        assert locked < journal and any(db in s and "close(" in s for s in proof[journal + 1:]), \
+            ("proof order", outline(proof))
+        assert not any("F_WRLCK" in s and "F_SETLK" in s or "unlink(" in s for s in proof), ("proof lock", outline(proof))
     if recovery or verified:
         last = opens[-1]
         assert "O_RDWR" in calls[last]

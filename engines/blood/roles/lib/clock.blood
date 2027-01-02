@@ -20,36 +20,42 @@ priv fn released(gate: i32, preparation: i64) -> bool needs { Os } {
     }
 }
 
-// A trusted sibling timestamps CLOEXEC independently of the submitter.
-// Never timestamp before exec (slow setup would shorten the deadline) or
-// on return to the operator (a stopped operator would extend it). No app
+// A trusted sibling brackets CLOEXEC independently of the submitter. No app
 // code and no access to the mapper's stdin/stdout or operator channels.
 priv fn timestamp(ack: i32, gate: i32, stamp: i32, preparation: i64) -> i32 needs { Os } {
     if Os.dup(ack, 0) != 0 || Os.dup(stamp, 1) != 1 || Os.dup(gate, 2) != 2 ||
-        Os.mark(3, std.u32.MAX, 0) != 0 || Os.write(2, "G") != 1 { return 1 }
+        Os.mark(3, std.u32.MAX, 0) != 0 { return 1 }
+    let lower = Os.ns(1)
+    if lower <= 0 || Os.write(2, "G") != 1 { return 1 }
     let byte: Vec<u8> = [0]
     loop {
-        // Only a read begun after expiry can prove the writer was still
-        // open then. An old EAGAIN may span exec and the setup deadline.
+        // An EAGAIN return can be delayed past exec and even setup expiry.
+        // Only its pre-read sample proves a time the writer was still open.
         let before = Os.ns(1)
-        if before <= 0 { return 1 }
+        if before < lower { return 1 }
         let n = Os.read(0, mut byte, 0)
         if n == 0 {
             let t = Os.ns(1)
             if t < before { return 1 }
             let record = std.bytes.Bytes.new()
             record.push_u64_be(t.to_u64())
-            if Os.write(1, record) != 8 { return 1 }
+            record.push_u64_be(lower.to_u64())
+            if Os.write(1, record) != 16 { return 1 }
             return 0
         }
         // Any byte means setup/exec failed; it never starts a mapper clock.
         if before >= preparation || (n != AGAIN && n != EINTR) { return 1 }
+        if n == AGAIN { lower = before }
         let _ = Os.sleep_us(1000)
     }
 }
 
-priv fn record_exec(at: i64, mut result: Outcome) {
-    if result.deadline == 0 || at + LIMIT < result.deadline { result.deadline = at + LIMIT }
+// Intersect both observers' evidence. Zero denotes an unknown endpoint.
+// A stale read or a late publication can never widen either bound.
+priv fn record_exec(lower: i64, upper: i64, mut result: Outcome) -> bool {
+    if lower > result.lower { result.lower = lower }
+    if upper != 0 && (result.upper == 0 || upper < result.upper) { result.upper = upper }
+    result.upper == 0 || result.lower <= result.upper
 }
 
 // Publication and exit are independent. A stopped sibling may have already
@@ -57,15 +63,19 @@ priv fn record_exec(at: i64, mut result: Outcome) {
 // yet is EAGAIN. The sole record is one atomic write.
 priv fn read_stamp(stamp: i32, mut result: Outcome) -> bool needs { Os } {
     if result.stamped { return true }
-    let bytes: Vec<u8> = Vec.filled(8, 0)
+    let bytes: Vec<u8> = Vec.filled(16, 0)
     let n = Os.read(stamp, mut bytes, 0)
     if n == EINTR { n = Os.read(stamp, mut bytes, 0) }
     if n == AGAIN { return true }
-    if n != 8 || bytes[0] >= 128 { return false }
-    let at: i64 = 0
-    for i in 0..8 { at = at * 256 + bytes[i].to_i64() }
-    if at <= 0 || at > Os.ns(1) { return false }
-    record_exec(at, mut result)
+    if n != 16 || bytes[0] >= 128 || bytes[8] >= 128 { return false }
+    let upper: i64 = 0
+    let lower: i64 = 0
+    for i in 0..8 {
+        upper = upper * 256 + bytes[i].to_i64()
+        lower = lower * 256 + bytes[i + 8].to_i64()
+    }
+    if lower <= 0 || upper < lower || upper > Os.ns(1) { return false }
+    if !record_exec(lower, upper, mut result) { return false }
     result.stamped = true
     true
 }
@@ -94,6 +104,8 @@ priv fn reap_clock(stamp: i32, retire: bool, mut result: Outcome) -> bool needs 
 
 priv fn launched(ack: i32, gate: i32, stamp: Pipe, preparation: i64,
     mut result: Outcome) needs { Os } fails { stage.Error } {
+    // The gate is still closed, even if our very first read will see EOF.
+    result.lower = now()?
     let clock = Os.fork()
     if clock < 0 { fail io() }
     if clock == 0 {
@@ -106,16 +118,21 @@ priv fn launched(ack: i32, gate: i32, stamp: Pipe, preparation: i64,
         if !reap_clock(stamp.reader, false, mut result) { fail io() }
         // EOF is persistent for both readers. Timestamp it here even when
         // the sibling is still parked immediately after opening the gate.
+        let before = now()?
         let n = Os.read(ack, mut byte, 0)
         let t = now()?
-        if n == 0 { record_exec(t, mut result) } else if n != AGAIN && n != EINTR { fail io() }
+        if n == 0 {
+            if t < before || !record_exec(0, t, mut result) { fail io() }
+        } else if n == AGAIN {
+            if !record_exec(before, 0, mut result) { fail io() }
+        } else if n != EINTR { fail io() }
         if t >= preparation {
             // We may have been stopped between read and now(), even on
             // EAGAIN. Reconcile a timely publication before failing setup.
             if !read_stamp(stamp.reader, mut result) { fail io() }
-            if result.deadline == 0 || result.deadline - LIMIT >= preparation { fail io() }
+            if result.upper == 0 || result.upper >= preparation { fail io() }
         }
-        if result.deadline != 0 { return }
+        if result.upper != 0 { return }
         let _ = Os.sleep_us(1000)
     }
 }

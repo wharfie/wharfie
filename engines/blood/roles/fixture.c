@@ -56,7 +56,8 @@ int main(int argc, char **argv) {
             !strcmp(getenv("RAW"), "\xfe") && !getenv("WHARFIE_SETTING_RAW")) return 17;
         return 36;
     }
-    if (!mode || strcmp(mode, "mapper") || argc != 2) return 37;
+    // Echo the first of two arguments too. Only the engine can refuse that.
+    if (!mode || strcmp(mode, "mapper") || argc < 2 || argc > 3) return 37;
     const char *p = argv[1];
 #define IS(k) (!strcmp(p, "/" k))
     dprintf(2, "private-application-diagnostic\n");
@@ -67,7 +68,7 @@ int main(int argc, char **argv) {
     if (strlen(p) == 4096 && open(p, O_RDONLY) >= 0) return 41;
     if (IS("before-limit")) usleep(4700000);
     if (IS("after-limit")) {
-        // Complete a valid response during the supervisor's drain window.
+        // A valid response just after expiry, even if both readers paused.
         signal(SIGTERM, SIG_IGN);
         usleep(5040000);
     }
@@ -76,7 +77,7 @@ int main(int argc, char **argv) {
     else if (IS("short-header")) send_bytes("\0\0", 2);
     else if (IS("short-body")) send_bytes("\0\0\0\2{", 5);
     else if (IS("oversize-live")) {
-        send_bytes("\xff\xff\xff\xff", 4);
+        send_bytes("\0\x10\0\1", 4);
         stay();
     } else if (IS("invalid-live")) {
         send_bytes("\0\0\0\1{", 5);
@@ -97,6 +98,7 @@ int main(int argc, char **argv) {
         const char *pattern = "{\"input\":{\"path\":\"%s\"},\"processVersion\":1}";
         if (IS("version")) pattern = "{\"input\":{\"path\":\"%s\"},\"processVersion\":true}";
         if (IS("wrong")) pattern = "{\"input\":{\"path\":\"%s\"},\"processVersion\":2}";
+        if (IS("unversioned")) pattern = "{\"input\":{\"path\":\"%s\"}}";
         if (IS("duplicate")) pattern = "{\"input\":{\"path\":\"%s\",\"p\\u0061th\":\"/duplicate\"},\"processVersion\":1}";
         if (IS("extra")) pattern = "{\"input\":{\"path\":\"%s\"},\"x\":0,\"processVersion\":1}";
         if (IS("nested")) pattern = "{\"input\":{\"path\":\"%s\",\"x\":0},\"processVersion\":1}";
