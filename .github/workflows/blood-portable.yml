@@ -64,18 +64,22 @@ jobs:
           python3 -I -B engines/blood/portable/verifier/checks.py "${instrumented[@]}"
       - name: Drive both Blood operators with the independent judge
         if: ${{ !cancelled() && steps.builds.outcome == 'success' && github.head_ref == 'dual/496-blood-portable' }}
+        shell: bash # pipefail: keep the judge's exit through tee
         run: |
           test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
           git diff --exit-code HEAD -- conformance/v1 engines/blood
           root="$RUNNER_TEMP/blood"
           sha256sum --strict --quiet --check "$root"/{runtime,loader}.lock
-          echo 'Draft preflight: both builds require the six joint root trials from #500.'
+          # #500 supplies six joint root trials. Without them the judge must
+          # refuse each build. Accept only that exact refusal here.
           common=(--engine blood --schema blood.m1.3 --handler "$RUNNER_TEMP/handler" --reader "$root/reader" --runtime-lock "$root/runtime.lock" --loader-lock "$root/loader.lock")
-          test_rc=0
-          release_rc=0
-          python3 -B conformance/v1/driver/run.py engine "${common[@]}" \
-            --program "$root/test" --verifier "$root/verifier" --probe "$root/probe" || test_rc=$?
-          python3 -B conformance/v1/driver/run.py engine "${common[@]}" \
-            --program "$root/release" --release || release_rc=$?
-          echo "Independent judge exits: instrumented=$test_rc release=$release_rc"
-          test "$test_rc" = 0 && test "$release_rc" = 0
+          failed=0
+          judge() {
+            local mode="$1" report="$RUNNER_TEMP/blood-$1.jsonl" status=0
+            shift
+            python3 -B conformance/v1/driver/run.py engine "${common[@]}" "$@" | tee "$report" || status=$?
+            python3 -B conformance/v1/driver/preflight.py "$report" "$status" "$mode"
+          }
+          judge instrumented --program "$root/test" --verifier "$root/verifier" --probe "$root/probe" || failed=1
+          judge release --program "$root/release" --release || failed=1
+          test "$failed" = 0
