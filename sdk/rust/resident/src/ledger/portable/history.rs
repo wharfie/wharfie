@@ -62,6 +62,14 @@ fn push(data: &mut Value, table: &str, row: Value) -> Result<()> {
     Ok(())
 }
 
+// The wall clock can step back after a fire. No later activity of the run
+// may start at a time before it, but a claim may.
+pub(super) fn may_start(data: &Value, now: u64) -> bool {
+    data["timer"]["firedAtUnixMs"]
+        .as_u64()
+        .is_none_or(|fired| fired <= now)
+}
+
 impl History {
     pub(super) fn new(name: &str, request: Request, descriptor: &Descriptor) -> Result<Self> {
         // Portable delays allow the full safe-integer range. The sum
@@ -321,6 +329,7 @@ impl History {
             }
             Change::Start { start } => {
                 ensure!(self.claimed && epoch == owner, "invalid start");
+                ensure!(may_start(&self.data, now), "start before the fire");
                 let nonce = run
                     .attempt_fence
                     .as_deref()

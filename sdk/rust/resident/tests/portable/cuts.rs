@@ -3,6 +3,7 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::os::unix::{fs::OpenOptionsExt, process::ExitStatusExt};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(super) fn inherit(cmd: &mut Command, channel: &UnixStream) {
     let fd = channel.as_raw_fd();
@@ -110,6 +111,13 @@ fn gone(pid: u32) -> Result<()> {
         thread::sleep(Duration::from_millis(10));
     }
     Ok(())
+}
+
+fn wall() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
 }
 
 fn queued(fd: &impl AsRawFd) -> Result<usize> {
@@ -1766,6 +1774,138 @@ fn takeover_observes_the_same_session_but_the_latest_committed_fire() -> Result<
     t.drain(&root, new, 3)
 }
 
+// Fire a new run's timer three seconds ahead of the real clock, then pause at
+// this cut. A reply without a clock steps back to the real one. Only the
+// `claimed` cut needs the verify invocation, which is the same in any root.
+fn fired_ahead(
+    t: &Trial,
+    root: &Path,
+    boundary: &str,
+    verify: &Value,
+) -> Result<(Owner, UnixStream, u64)> {
+    t.start(root)?;
+    let mut run = t.read(root)?["runs"][0].clone();
+    let wait = key(&run, "clock-step-01", "wait-committed", 2);
+    run["invocations"][0] = verify.clone();
+    let mut cut = key(&run, "clock-step-01", boundary, 2);
+    if boundary != "fire-committed" {
+        // The first one was for capture.
+        cut["occurrence"] = json!(2);
+    }
+    let (mut clock, peer) = arm(None, &[wait.clone(), cut.clone()])?;
+    let owner = t.worker(root, None, Some(&peer))?;
+    drop(peer);
+    ensure!(receive(&mut clock)?["hit"] == wait);
+    let fired = wall() + 3000;
+    send(&mut clock, &json!({"clockUnixMs":fired}))?;
+    let hit = receive(&mut clock)?;
+    ensure!(hit["hit"] == cut && hit["nowUnixMs"] == fired);
+    Ok((owner, clock, fired))
+}
+
+#[test]
+#[ignore = "requires the hosted native witness"]
+fn a_clock_that_steps_back_after_a_fire_only_delays_the_start() -> Result<()> {
+    let t = Trial::new()?;
+    let mut verify = Value::Null;
+    // Step back before the run is selected, claimed and started.
+    for boundary in ["fire-committed", "prepared", "claimed"] {
+        let root = t.root(boundary)?;
+        let (owner, mut clock, fired) = fired_ahead(&t, &root, boundary, &verify)?;
+        let ledger = root.join("portable-rust/ledger");
+        let before = fs::read(&ledger)?;
+        send(&mut clock, &json!({"clockUnixMs":null}))?;
+        thread::sleep(Duration::from_secs(1));
+        let waiting = t.read(&root)?;
+        let unchanged = fs::read(&ledger)? == before;
+        let pid = owner.0.id();
+        let children = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))?;
+        ensure!(wall() < fired, "too late to observe the wait");
+        ensure!(waiting["runs"][0]["cursor"]["current"]["status"] == "READY");
+        ensure!(children.trim().is_empty(), "prepared a guard");
+        let claimed = boundary == "claimed";
+        ensure!(unchanged != claimed, "wrote while waiting");
+
+        // The same worker goes on by itself.
+        wait_for(&t, &root, "COMPLETED")?;
+        t.drain(&root, owner, 2)?;
+        let run = &t.read(&root)?["runs"][0];
+        let events = run["events"].as_array().context("missing events")?;
+        let kinds: Value = events[5..].iter().map(|e| e["type"].clone()).collect();
+        if claimed {
+            let lost = ["CLAIMED", "ABANDONED", "CLAIMED", "STARTED", "COMPLETED"];
+            assert_eq!(kinds, json!(lost));
+            assert_eq!(events[6]["body"]["started"], false);
+        } else {
+            assert_eq!(kinds, json!(["CLAIMED", "STARTED", "COMPLETED"]));
+        }
+        assert_eq!(run["timer"]["firedAtUnixMs"], fired);
+        let started = &events[events.len() - 2];
+        ensure!(started["observedAtUnixMs"].as_u64() >= Some(fired));
+        verify = run["invocations"][1].clone();
+    }
+    // Each activity ran once: two in each of the three roots.
+    ensure!(fs::read(t.stage.path().join("witness/synced"))? == [1; 6]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the hosted native witness"]
+fn other_work_goes_first_while_a_run_waits_for_the_clock() -> Result<()> {
+    let t = Trial::new()?;
+    let root = t.root("behind")?;
+    let (owner, mut clock, fired) = fired_ahead(&t, &root, "fire-committed", &Value::Null)?;
+    doc(&mut t.submit(&root, "other"))?;
+    let queue = t.read(&root)?;
+    let at = |i: usize| queue["work"][i]["runId"] == queue["runs"][i]["scope"]["runId"];
+    ensure!(at(0) && at(1), "the waiting run is not first");
+    send(&mut clock, &json!({"clockUnixMs":null}))?;
+    wait_for(&t, &root, "COMPLETED")?;
+    t.drain(&root, owner, 2)?;
+    let state = t.read(&root)?;
+    let started = |run: usize, seq: usize| -> Result<u64> {
+        let event = &state["runs"][run]["events"][seq - 1];
+        ensure!(event["type"] == "STARTED");
+        event["observedAtUnixMs"].as_u64().context("missing time")
+    };
+    ensure!(started(1, 3)? < fired && started(0, 7)? >= fired);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the hosted native witness"]
+fn a_worker_waiting_for_the_clock_still_sees_a_takeover_or_drain() -> Result<()> {
+    let t = Trial::new()?;
+    for drained in [false, true] {
+        let root = t.root(if drained { "drained" } else { "replaced" })?;
+        let (old, mut clock, fired) = fired_ahead(&t, &root, "fire-committed", &Value::Null)?;
+        send(&mut clock, &json!({"clockUnixMs":null}))?;
+        thread::sleep(Duration::from_millis(500));
+        let new = if drained {
+            t.drain(&root, old, 2)?;
+            t.worker_at(&root, None, None, 3)?
+        } else {
+            let new = t.worker(&root, Some(2), None)?;
+            exited(old, 4, "STALE_EPOCH\n")?;
+            new
+        };
+        let waiting = t.read(&root)?;
+        ensure!(wall() < fired, "too late to observe the wait");
+        ensure!(waiting["runs"][0]["head"] == 5, "claimed while waiting");
+
+        // The next worker has to wait just the same.
+        wait_for(&t, &root, "COMPLETED")?;
+        t.drain(&root, new, 3)?;
+        let run = &t.read(&root)?["runs"][0];
+        assert_eq!(run["head"], 8);
+        let started = &run["events"][6];
+        ensure!(started["type"] == "STARTED" && started["epoch"] == 3);
+        ensure!(started["observedAtUnixMs"].as_u64() >= Some(fired));
+    }
+    ensure!(fs::read(t.stage.path().join("witness/synced"))? == [1; 4]);
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires the hosted native witness"]
 fn a_takeover_cannot_commit_between_the_last_fence_check_and_the_grant() -> Result<()> {
@@ -1890,14 +2030,6 @@ fn release_capture_arm(t: &Trial, root: &Path) -> Result<()> {
 #[ignore = "measures both actual builds against the hosted native witness"]
 fn takeover_reaches_the_real_verify_read_before_a_restarted_delay() -> Result<()> {
     use rustix::fs::{CWD, Mode, mkfifoat};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    let wall = || {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64
-    };
     for program in [ENGINE, &env::var("PORTABLE_RELEASE")?] {
         for early in [true, false] {
             let t = Trial::stage(program)?;

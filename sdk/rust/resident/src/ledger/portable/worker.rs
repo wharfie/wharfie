@@ -46,6 +46,26 @@ pub(super) fn fenced(
     Ok((actual, live))
 }
 
+// The first queued run that may start now. One that must wait for the clock
+// keeps its place, but doesn't hold up the work behind it.
+pub(super) fn startable(
+    tx: &Connection,
+    d: &Descriptor,
+    owner: &Authority,
+    time: u64,
+) -> Result<Option<String>> {
+    let mut queue =
+        tx.prepare("SELECT name FROM pending WHERE phase='READY' ORDER BY due_ms,rowid")?;
+    let mut rows = queue.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(0)?;
+        if may_start(&located(tx, d, &name, owner)?.data, time) {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
+}
+
 pub(super) fn settle(
     db: &mut Ledger,
     d: &Descriptor,
@@ -241,6 +261,16 @@ impl Worker {
         Ok(())
     }
 
+    /// The run that this worker may claim now. A reader is enough to decide.
+    pub fn ready(&self, db: &mut Ledger) -> Result<Option<String>> {
+        let tx = db.0.transaction()?;
+        let actual = self.require(&tx)?;
+        if actual.row.mode == "DRAINING" {
+            return Ok(None);
+        }
+        startable(&tx, &self.stage.descriptor, &actual, now()?)
+    }
+
     // Observe eligibility without occupying the writer slot. Takeover can
     // win here. On return, under BEGIN IMMEDIATE, compare the exact head,
     // activation, due time and owner again before committing the fire.
@@ -298,16 +328,24 @@ impl Worker {
             drop(tx);
         }
         if let Some(launch) = launch
-            && let Some(name) = writers::ready(&db.0, epoch, &d.id.revision_id, &db.3)?
+            && let Some(name) = self.ready(db)?
+            && let Some(work) = self.claim(db, &name, launch)?
         {
-            return self.claim(db, &name, launch);
+            return Ok(work);
         }
         Ok(Work::Idle {
             next_due: timer.map(|(_, due)| due),
         })
     }
 
-    fn claim(&self, db: &mut Ledger, name: &str, launch: &dyn crate::Launch) -> Result<Work> {
+    // `None` means that the clock has stepped back behind the run's last fire
+    // since it was selected. Nothing has started then and the run is READY.
+    fn claim(
+        &self,
+        db: &mut Ledger,
+        name: &str,
+        launch: &dyn crate::Launch,
+    ) -> Result<Option<Work>> {
         use rusqlite::TransactionBehavior::Exclusive;
 
         let d = &self.stage.descriptor;
@@ -327,23 +365,21 @@ impl Worker {
         let tx = db.0.transaction_with_behavior(Exclusive)?;
         let actual = self.require(&tx)?;
         if actual.row.mode == "DRAINING" {
-            return Ok(Work::Draining);
+            return Ok(Some(Work::Draining));
         }
         // Verify the queue entry first. Losing it is not losing the turn.
+        // Ignore its position, because which run may go first depends on the
+        // clock.
         let mut h = located(&tx, d, name, &actual)?;
-        ensure!(
-            writers::ready(&tx, epoch, &d.id.revision_id, &db.3)?.as_deref() == Some(name),
-            Refusal::Stale
-        );
+        ensure!(h.status() == "READY", Refusal::Stale);
         h.run.epoch = epoch;
         require_fence(&tx, &h.run, &d.id)?;
-        h.publish(
-            &tx,
-            Change::Claim { nonce: nonce(&tx)? },
-            &[],
-            epoch,
-            now()?,
-        )?;
+        let time = now()?;
+        if !may_start(&h.data, time) {
+            return Ok(None);
+        }
+        let change = Change::Claim { nonce: nonce(&tx)? };
+        h.publish(&tx, change, &[], epoch, time)?;
         launch.check_ready()?;
         commit(tx, &d.id, Some(&h))?;
         #[cfg(all(feature = "portable-test", debug_assertions))]
@@ -361,24 +397,24 @@ impl Worker {
             claim.claimed && claim.data == h.data && claim.run.attempt_fence == h.run.attempt_fence,
             Refusal::Stale
         );
-        if actual.row.mode == "DRAINING" {
-            claim.publish(&tx, Change::Abandon, &[], epoch, now()?)?;
+        // Nothing has started yet. A drain, or a clock that is behind the
+        // fire again, only costs this claim: the run returns to the queue
+        // with its next generation.
+        let draining = actual.row.mode == "DRAINING";
+        let time = now()?;
+        if draining || !may_start(&claim.data, time) {
+            claim.publish(&tx, Change::Abandon, &[], epoch, time)?;
             commit(tx, &d.id, Some(&claim))?;
-            return Ok(Work::Draining);
+            return Ok(draining.then_some(Work::Draining));
         }
         // Verify the final ACK at the commit boundary, after constructing
         // the tentative start. A failed challenge abandons only the claim.
         let start = claim.start()?;
         tx.execute_batch("SAVEPOINT tentative_start")?;
-        claim.publish(
-            &tx,
-            Change::Start {
-                start: start.clone(),
-            },
-            &[],
-            epoch,
-            now()?,
-        )?;
+        let change = Change::Start {
+            start: start.clone(),
+        };
+        claim.publish(&tx, change, &[], epoch, time)?;
         if let Err(error) = launch.check_ready() {
             tx.execute_batch("ROLLBACK TO tentative_start; RELEASE tentative_start")?;
             h.publish(&tx, Change::Abandon, &[], epoch, now()?)?;
@@ -409,7 +445,8 @@ impl Worker {
         self.stage.recheck()?;
         self.handoff.release(&start)?;
         drop(tx);
-        Ok(Work::Attempt(Box::new(Session { run: claim.run }), start))
+        let session = Box::new(Session { run: claim.run });
+        Ok(Some(Work::Attempt(session, start)))
     }
 
     pub fn finish(

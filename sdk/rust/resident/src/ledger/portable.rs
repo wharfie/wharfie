@@ -15,7 +15,7 @@ mod history;
 pub(crate) mod observe;
 pub(crate) mod root;
 mod worker;
-use history::{Change, History};
+use history::{Change, History, may_start};
 pub(crate) use worker::Worker;
 
 #[cfg(not(all(feature = "portable-test", debug_assertions)))]

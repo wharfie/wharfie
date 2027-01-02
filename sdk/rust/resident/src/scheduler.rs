@@ -45,6 +45,14 @@ impl Profile {
         }
     }
 
+    fn has_ready_work(&self, db: &mut Ledger, epoch: i64) -> Result<bool> {
+        match self {
+            Self::Embedded => db.has_ready_work(epoch),
+            #[cfg(all(feature = "portable", target_os = "linux"))]
+            Self::Portable(worker) => Ok(worker.ready(db)?.is_some()),
+        }
+    }
+
     fn settle(
         &self,
         db: &mut Ledger,
@@ -267,7 +275,7 @@ fn coordinate<'scope>(
         }
         let due = retry.is_none_or(|at| at <= Instant::now());
         let mut launch = None;
-        if due && active.len() < limit && (repeats || db.has_ready_work(epoch)?) {
+        if due && active.len() < limit && (repeats || profile.has_ready_work(db, epoch)?) {
             match runner.launch() {
                 Ok(ready) => {
                     launch = Some(ready);

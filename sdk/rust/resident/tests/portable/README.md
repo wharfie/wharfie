@@ -49,6 +49,22 @@ The [hosted test](cuts.rs) therefore requires the same worker to dispatch
 another run afterwards and then drain. The reader, the verifier, `output`
 and a second worker must all accept the failed run.
 
+## A clock that steps back after a fire
+
+A start may not be earlier than its run's last fire. The ledger tests
+check this for a new start and on replay, where a claim may be earlier.
+The [hosted tests](cuts.rs) fire the timer three seconds ahead of the real
+clock, then let the worker go on with the real one.
+
+| The clock steps back | Until it reaches the fire | Then |
+| --- | --- | --- |
+| Before the run is selected or claimed | Nothing is written and there is no guard | Generation 1 starts |
+| Between the claim and the start | One abandoned claim, then the same | Generation 2 starts |
+
+Other work goes first, even if it is behind the waiting run in the queue.
+A takeover or drain ends the old worker during the wait. The next worker
+then has to wait as well.
+
 ## Guard timing and delivery cuts
 
 Trace [the guard](../../src/native/guard/portable.rs) against the

@@ -178,6 +178,17 @@ as an error, so the transaction aborts. Admission refuses an impossible
 first step. Replay decides again from the retained rows. See the
 [limits and tests](../../sdk/rust/resident/tests/portable/README.md#any-step-before-one-that-can-never-start).
 
+The wall clock can step back after a timer fires. No activity of that run
+may then start at a time before the fire. `Worker::ready` skips the run and
+takes the next one in the queue. Meanwhile the worker polls as if it were
+idle: nothing is claimed or written, no guard is prepared, and a takeover or
+drain still gets through. `inspect` shows `READY`. If the clock steps back
+between the claim and the start, abandon only the claim, as after a failed
+final challenge. The run then waits with its next generation. Never raise a
+sample to the time of the fire. Replay refuses a STARTED before it as
+`6 INTEGRITY`, but accepts such a CLAIMED. See the
+[clock tests](../../sdk/rust/resident/tests/portable/README.md#a-clock-that-steps-back-after-a-fire).
+
 Each authored value has 64 levels to itself, so portable `error.details`
 can use all 64. The embedded resident also counts the `error` wrapper and
 stops at 63. Keep that limit: after a rollback, an earlier build must still

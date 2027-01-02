@@ -1604,6 +1604,80 @@ mod tests {
     }
 
     #[test]
+    fn a_start_before_the_fire_is_refused_and_is_damaged_history() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (d, mut store, active) = active_store(root.path())?;
+        let epoch = active.row.epoch;
+        complete(&mut store, &d, epoch, &json!("ok"))?;
+        fire(&mut store, &d, 2003)?;
+        // A claim may be earlier than the fire, also for replay.
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        let mut h = checked(&tx, &d, "run")?;
+        let claim = Change::Claim { nonce: nonce(&tx)? };
+        h.publish(&tx, claim, &[], epoch, 2002)?;
+        commit(tx, &d.id, Some(&h))?;
+        let claimed = checked(&store.0, &d, "run")?;
+        let begin = || -> Result<Change> {
+            let start = claimed.start()?;
+            Ok(Change::Start { start })
+        };
+
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        let mut h = checked(&tx, &d, "run")?;
+        let error = h.publish(&tx, begin()?, &[], epoch, 2002).unwrap_err();
+        assert_eq!(error.to_string(), "start before the fire");
+        drop(tx);
+        let tx = store.0.transaction_with_behavior(Immediate)?;
+        let mut h = checked(&tx, &d, "run")?;
+        h.publish(&tx, begin()?, &[], epoch, 2003)?;
+        commit(tx, &d.id, Some(&h))?;
+
+        // Give the same start another time under a matching seal. Only the
+        // one before the fire is damage.
+        let query = "SELECT event FROM events WHERE seq=7";
+        let raw: String = store.0.query_row(query, [], |r| r.get(0))?;
+        let mut event: Value = serde_json::from_str(&raw)?;
+        for (at, intact) in [(2004, true), (2002, false)] {
+            event["observedAtUnixMs"] = json!(at);
+            let record = (&claimed.chain, &event, begin()?, codec::sha(b""));
+            let chain = codec::sha(&serde_json::to_vec(&record)?);
+            store.0.execute(
+                "UPDATE events SET observed_ms=?1,event=?2,chain=?3 WHERE seq=7",
+                params![at, event.to_string(), chain],
+            )?;
+            store
+                .0
+                .execute("UPDATE projections SET chain=?1", [chain])?;
+            let replay = checked(&store.0, &d, "run");
+            if intact {
+                assert_eq!(replay?.status(), "STARTED");
+            } else {
+                let error = replay.err().context("accepted an early start")?;
+                assert_eq!(diagnostic(&error), (6, "INTEGRITY"));
+                assert_eq!(error.root_cause().to_string(), "start before the fire");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_run_that_waits_for_the_clock_does_not_hide_the_next() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (d, mut store, active) = active_store(root.path())?;
+        complete(&mut store, &d, active.row.epoch, &json!("ok"))?;
+        fire(&mut store, &d, 2003)?;
+        assert_eq!(worker::startable(&store.0, &d, &active, 2002)?, None);
+        let request = d.request("other", "check", json!({"path":"/input"}))?;
+        admit(&mut store, &d, "other", request)?;
+        // The first run is still first in the queue.
+        for (time, name) in [(2002, "other"), (2003, "run")] {
+            let next = worker::startable(&store.0, &d, &active, time)?;
+            assert_eq!(next.as_deref(), Some(name));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn an_impossible_first_step_is_refused_before_admission() -> Result<()> {
         let request = activity("verify", json!({"kind":"workflow-input"}));
         for (first, input) in [
