@@ -790,15 +790,19 @@ mod tests {
             worker::challenge(&mut store, &d, &active, &h.run, inject, None)?;
             assert_eq!(checked(&store.0, &d, "run")?.chain, h.chain);
         }
-        let mut credited = |view: &str, reads: usize, inject: &str| -> Result<()> {
+        let mut credited = |view: &str, least: usize, inject: &str| -> Result<()> {
             shadow(&store.0, view)?;
-            for passed in 0..reads {
+            // Fail each read in turn until the refusal needs no more.
+            let mut passed = 0;
+            loop {
                 STORED.set((passed, ffi::SQLITE_IOERR_READ));
                 let result = worker::challenge(&mut store, &d, &active, &h.run, inject, None);
-                let error = result.err().context("credited a storage failure")?;
+                let Err(error) = result else { break };
                 assert_eq!(sqlite_code(&error), Some(ffi::SQLITE_IOERR_READ));
                 assert_eq!(diagnostic(&error), (6, "IO"), "{inject} {passed}");
+                passed += 1;
             }
+            assert!(passed >= least, "{inject} {passed}");
             let table = view.split_whitespace().nth(3).context("no table")?;
             store.0.execute_batch(&format!("DROP VIEW temp.{table}"))?;
             Ok(())
@@ -807,7 +811,10 @@ mod tests {
             credited(AUTHORITY, 1, inject)?;
         }
         for inject in report {
-            credited(AUTHORITY, 2, inject)?;
+            // A different queued head already decides the final comparison.
+            // SQLite need not read the authority row a second time.
+            let least = if inject == "stale-head" { 1 } else { 2 };
+            credited(AUTHORITY, least, inject)?;
             credited(PENDING, 2, inject)?;
         }
         assert_eq!(checked(&store.0, &d, "run")?.chain, h.chain);
