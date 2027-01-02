@@ -225,14 +225,15 @@ def outline(calls):
 def assert_prefix(root, calls, *, recovery, verified=False, hot=False):
     # Require the raw read and close before any SQLite handle or lock. A
     # read-only SQLite open might touch the journal too, so count all opens.
-    db = f"<{root / DB}>"
+    # Match SQLite's whole journal name: a trial's own root can end the same way.
+    db, hot_name = f"<{root / DB}>", DB + "-journal"
     opens = [i for i, s in enumerate(calls) if " open" in s and db in s]
     assert len(opens) == 1 + int(recovery or verified) + int(recovery or hot), ("main-file opens", outline(calls))
     first = opens[0]
     assert "openat2(" in calls[first] and "O_RDONLY" in calls[first], ("raw open", outline(calls))
     prefix = calls[:opens[1]] if len(opens) > 1 else calls
     assert not any("O_RDWR" in s or "O_WRONLY" in s or "O_CREAT" in s for s in prefix), ("raw access", outline(prefix))
-    assert not any("F_SETLK" in s or (" open" in s and "-journal" in s) for s in prefix), ("raw lock", outline(prefix))
+    assert not any("F_SETLK" in s or (" open" in s and hot_name in s) for s in prefix), ("raw lock", outline(prefix))
     reads = [s for s in prefix if "pread64(" in s and db in s]
     assert (len(reads) == 2 and reads[0].endswith("8192, 0) = 8192") and reads[1].endswith("1, 86015) = 1")), \
         ("raw reads", outline(prefix))
@@ -242,7 +243,7 @@ def assert_prefix(root, calls, *, recovery, verified=False, hot=False):
         assert "O_RDONLY" in proof[0] and not any("O_RDWR" in s or "O_CREAT" in s for s in proof), \
             ("proof access", outline(proof))
         locked = next(i for i, s in enumerate(proof) if db in s and "F_RDLCK" in s and "F_SETLK" in s)
-        journal = next(i for i, s in enumerate(proof) if "-journal" in s and "pread64(" in s)
+        journal = next(i for i, s in enumerate(proof) if f"{hot_name}>" in s and "pread64(" in s)
         assert locked < journal and any(db in s and "close(" in s for s in proof[journal + 1:]), \
             ("proof order", outline(proof))
         assert not any("F_WRLCK" in s and "F_SETLK" in s or "unlink(" in s for s in proof), ("proof lock", outline(proof))
