@@ -1,0 +1,6 @@
+Package {
+    name: "misuse"
+    entry: "misuse.main"
+    deps: [Dep { name: "wharfie", allow_ffi: true }]
+    ffi: Ffi { symbols: ["system"] }
+}

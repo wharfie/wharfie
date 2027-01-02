@@ -1,0 +1,68 @@
+/// The example application's one program. The host picks its role through WHARFIE_NATIVE_MODE.
+namespace handler
+
+pub fn main() -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    match wharfie.role() {
+        .Some(.Cli) => cli(std.os.args_bytes())?
+        .Some(.Mapper) => wharfie.reply(workflow_input(std.os.args_bytes()))?
+        .Some(.Activity) => provide { std.os.Libc, Fixture } { activity() }
+        .None => {
+            std.sys.Stdio.write_err_bytes("Run this program through its Wharfie host.\n")?
+            64
+        }
+    }
+}
+
+priv fn activity() -> u8 needs { std.os.Libc, Fixture, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let names = app.steady_file().activities
+    names.append_move(move app.sdk_example().activities)
+    try {
+        wharfie.serve(names) { call, mut attempt => try run(call, mut attempt) }?
+        0
+    } catch {
+        // The kit's status for a first frame that isn't a start. No attempt exists to answer for.
+        wharfie.Invalid {} => 64
+    }
+}
+
+// The `check` workflow's input is one absolute path. The mapper never touches the file.
+priv fn workflow_input(args: Vec<std.bytes.Bytes>) -> Option<std.json.Value> {
+    if args.len() != 1 || args[0].len() > 4096 { return .None }
+    let path = args[0].to_str() ?? return .None
+    if !path.starts_with("/") { return .None }
+    .Some(wharfie.object([("path", wharfie.text(path))]))
+}
+
+priv fn cli(args: Vec<std.bytes.Bytes>) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let option = if args.is_empty() { "" } else { args[0].to_str() ?? "" }
+    if args.len() == 1 && option == "--terminate" {
+        std.sys.Process.kill(std.sys.Process.pid().to_u64(), 15)?
+    }
+    if args.len() == 1 && option == "--cwd" {
+        let label = std.sys.Env.var("SDK_CLI_LABEL") ?? ""
+        std.sys.Stdio.write_out(std.sys.Fs.read("message")?)?
+        std.sys.Stdio.write_out(":$label\n")?
+        return 0
+    }
+    if args.len() == 2 && option == "--raw" {
+        std.sys.Stdio.write_out(args[1])?
+        return 0
+    }
+    let words: Vec<std.json.Value> = []
+    for arg in args { words.push(wharfie.text(arg.to_str() ?? return 64)) }
+    let line = wharfie.canonical(wharfie.list(move words)) ?? return 64
+    std.sys.Stdio.write_out("$line\n")?
+    let chunk = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut chunk)? > 0 {
+        std.sys.Stdio.write_out(chunk)?
+        chunk.clear()
+    }
+    std.sys.Stdio.write_err_bytes("cli\n")?
+    7
+}

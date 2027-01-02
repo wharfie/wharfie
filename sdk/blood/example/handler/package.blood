@@ -1,0 +1,10 @@
+Package {
+    name: "handler"
+    entry: "handler.main"
+    deps: [Dep { name: "wharfie", allow_ffi: true }, Dep { name: "app" }]
+    // The fixture's initializer and helper, and std.os.Libc for wharfie.serve.
+    ffi: Ffi {
+        symbols: ["example_helper"]
+        linux: Link { c_sources: ["fixture.c"], c_flags: ["-Wall", "-Wextra"] }
+    }
+}

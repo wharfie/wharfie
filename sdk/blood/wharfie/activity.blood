@@ -1,0 +1,446 @@
+/// The handler process: its role, the mapper's reply and one Activity Protocol v1 attempt.
+namespace wharfie
+
+@derive(Copy, Eq)
+pub enum Role { Cli, Mapper, Activity }
+
+/// The role the host launched this process for, or `.None` outside a host.
+pub fn role() -> Option<Role> needs { std.sys.Env } {
+    let mode = std.sys.Env.var("WHARFIE_NATIVE_MODE") ?? ""
+    match mode {
+        "cli" => .Some(.Cli)
+        "mapper" => .Some(.Mapper)
+        "activity" => .Some(.Activity)
+        _ => .None
+    }
+}
+
+/// Answers the mapper role with the workflow input, or refuses the arguments given `.None`.
+/// Returns the exit status; 2 is the process contract's refusal.
+pub fn reply(input: Option<std.json.Value>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(value) = input else { return 2 }
+    if !within(value, AUTHORED_DEPTH) { return 2 }
+    let message = object([("processVersion", std.json.Value.from_u64(1)), ("input", value.clone())])
+    let bytes = frame(message) ?? return 2
+    std.sys.Stdio.write_out(bytes)?
+    0
+}
+
+/// What the host asked for. The fencing token stays inside the SDK.
+pub struct Call {
+    pub activity: str
+    /// This ID and the next two are the same for every attempt at this call. An idempotency key
+    /// needs all three, because an invocation ID need only be unique within its run.
+    pub revision_id: str
+    pub run_id: str
+    pub invocation_id: str
+    /// New for every attempt.
+    pub attempt_id: str
+    pub input: std.json.Value
+    pub deadline_unix_ms: Option<u64>
+}
+
+/// An application error, reported as `failed`. `code` is lowercase words joined by hyphens and
+/// `details` is an object.
+pub struct Failure {
+    pub code: str
+    pub name: str
+    pub message: str
+    pub details: std.json.Value
+}
+
+/// Why an activity should stop. After any of these its return value no longer matters.
+@derive(Copy, Eq)
+pub enum Interruption {
+    /// The host cancelled. Cleanup, including logs, may continue for a few seconds.
+    Cancelled
+    /// The deadline passed first. Later logs are dropped. Becomes `Cancelled` if a cancel that the
+    /// host accepted in time arrives late.
+    Expired
+    /// The host or the activity broke the protocol. Later logs are dropped. Becomes `Expired` at the
+    /// deadline if the fault was the activity's and the host hasn't cancelled.
+    Broken
+}
+
+@derive(Copy, Eq)
+pub enum Level { Trace, Debug, Info, Warn, Error }
+
+/// One running attempt. Only the SDK can reach the host's pipes: stdin is empty from now on, and
+/// whatever this process or its children print goes to stderr.
+pub struct Attempt {
+    priv input: i32
+    priv output: i32
+    priv chunk: std.bytes.Bytes
+    priv id: str
+    priv deadline: Option<u64>
+    priv inbox: std.bytes.Bytes
+    priv eof: bool
+    priv sequence: u64
+    priv log_bytes: u64
+    // `.Broken` here is a fault in what the host sent, or in reading it.
+    priv stopped: Option<Interruption>
+    // Whether the activity broke the protocol.
+    priv misused: bool
+}
+
+// Bytes in a frame's length prefix.
+priv const PREFIX: u64 = 4
+priv const MAX_LOGS: u64 = 256
+priv const MAX_LOG_BYTES: u64 = 8388608
+// The most that one read takes.
+priv const CHUNK: u64 = 65536
+// Linux's commands for fcntl, which std.os doesn't name.
+priv const F_DUPFD: i32 = 0
+priv const F_DUPFD_CLOEXEC: i32 = 1030
+
+/// Serves the activity role: reads one start, calls `run` at most once and writes one terminal.
+/// `activities` are the names the application declares. Fails before writing anything if the
+/// process has arguments or the first frame isn't a valid start, because then there is no attempt
+/// to answer for.
+pub fn serve(
+    activities: Vec<str>,
+    run: |Call, mut Attempt| -> Result<std.json.Value, Failure>,
+) needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { Invalid } {
+    if std.os.args_bytes().len() > 0 { fail Invalid {} }
+    let input = take(0) ?? fail Invalid {}
+    let output = take(1) ?? fail Invalid {}
+    let attempt = Attempt {
+        input, output, chunk: std.bytes.Bytes.zeroed(CHUNK),
+        id: "", deadline: .None, inbox: std.bytes.Bytes.new(), eof: false,
+        sequence: 0, log_bytes: 0, stopped: .None, misused: false
+    }
+    let end: u64 = loop {
+        if attempt.frame_end()? is .Some(n) { break n }
+        if attempt.eof { fail Invalid {} }
+        let _ = attempt.pump(false, -1)
+    }
+    let call = read_start(attempt.inbox.view_range(PREFIX, end))?
+    attempt.inbox.consume(end)
+    attempt.id = call.attempt_id.clone()
+    attempt.deadline = call.deadline_unix_ms
+
+    // A cancel that is already here wins over an expired deadline, and both over dispatch.
+    let ready = attempt.wait(0) is .None && contains(activities, call.activity)
+    let reply: Option<std.bytes.Bytes> = if ready {
+        let result = run(call, mut attempt)
+        try attempt.outcome(result)
+    } else { .None }
+    // A cancel or the deadline still decides until the terminal's first byte is out, so wait for
+    // room before asking.
+    attempt.room()
+    let stop = attempt.wait(0)
+    // Part of a cancel is here, so the host has accepted it. No result or deadline may cross it.
+    if !attempt.inbox.is_empty() { stop = .Some(.Broken) }
+    // An undeclared activity or an unencodable result leaves no reply. Like a bad log, that is the
+    // activity's own fault, so a passed deadline comes first.
+    let bytes = match stop {
+        .Some(why) => attempt.interrupted(why)?
+        .None => reply ?? attempt.interrupted(.Broken)?
+    }
+    attempt.send(bytes)
+}
+
+/// Waits up to `ms` milliseconds and says whether to stop; `wait(0)` only checks. Cancellation is
+/// cooperative: call this during long work, and instead of sleeping. Once it returns an
+/// interruption every later call returns one at once.
+pub fn Attempt.wait(mut a: Attempt, ms: u64) -> Option<Interruption> needs { std.os.Libc, std.sys.Clock } {
+    let until = (std.sys.Clock.now() / 1000000).saturating_add(ms)
+    let timeout: u64 = 0
+    loop {
+        let (again, _) = a.pump(false, timeout.to_i32())
+        a.read_control()
+        if a.stopped is .Some(.Broken) { return a.stopped }
+        // Take everything the host has already sent before answering or looking at the clock.
+        if again {
+            timeout = 0
+            continue
+        }
+        // Only an accepted cancel keeps the activity's own fault ahead of the deadline.
+        if a.misused && a.stopped is .Some(.Cancelled) { a.stopped = .Some(.Broken) }
+        if a.stopped is .Some(_) { return a.stopped }
+        // Look at least once a second, in case someone steps the wall clock.
+        timeout = std.num.min(until.saturating_sub(std.sys.Clock.now() / 1000000), 1000)
+        if a.deadline is .Some(deadline) {
+            // A clock set before 1970 reads as 0. A negative number would wrap.
+            let now = (std.num.max(std.sys.Clock.wall().ns, 0) / 1000000).to_u64()
+            if now >= deadline {
+                a.stopped = .Some(.Expired)
+                return a.stopped
+            }
+            timeout = std.num.min(timeout, deadline - now)
+        }
+        if a.misused { return .Some(.Broken) }
+        if timeout == 0 { return .None }
+    }
+}
+
+/// Sends one structured log, and waits while the host isn't reading. `fields` is an object. A log
+/// that can't be encoded or that exceeds the protocol's limits is not sent, and the attempt ends as
+/// `protocol-failed`, or as `deadline-exceeded` if the deadline passes first.
+pub fn Attempt.log(
+    mut a: Attempt, level: Level, message: str, fields: std.json.Value,
+) needs { std.os.Libc, std.sys.Clock } {
+    let built: Option<std.bytes.Bytes> = try a.log_record(level, message, fields)
+    // The deadline may pass while this waits. A log dropped here counts for nothing.
+    a.room()
+    if a.wait(0) is .Some(why) && why != .Cancelled { return }
+    if built is .Some(bytes) {
+        a.log_bytes += bytes.len() - PREFIX
+        if a.sequence < MAX_LOGS && a.log_bytes <= MAX_LOG_BYTES {
+            a.send(bytes)
+            return
+        }
+    }
+    a.misused = true
+}
+
+priv fn Attempt.log_record(a: Attempt, level: Level, message: str, fields: std.json.Value) -> std.bytes.Bytes fails { Invalid } {
+    if !fields.is_object() || !within(fields, AUTHORED_DEPTH) { fail Invalid {} }
+    let name = match level {
+        .Trace => "trace"
+        .Debug => "debug"
+        .Info => "info"
+        .Warn => "warn"
+        .Error => "error"
+    }
+    a.record("log", [("level", text(name)), ("message", text(message)), ("fields", fields.clone())])?
+}
+
+priv fn Attempt.outcome(a: Attempt, result: Result<std.json.Value, Failure>) -> std.bytes.Bytes fails { Invalid } {
+    match result {
+        .Ok(value) => {
+            if !within(value, AUTHORED_DEPTH) { fail Invalid {} }
+            a.record("completed", [("result", value.clone())])?
+        }
+        .Err(failure) => a.error_record("failed", failure)?
+    }
+}
+
+priv fn Attempt.interrupted(a: Attempt, why: Interruption) -> std.bytes.Bytes fails { Invalid } {
+    let (kind, name, message) = match why {
+        .Cancelled => ("cancelled", "Cancelled", "The host cancelled this attempt.")
+        .Expired => ("deadline-exceeded", "DeadlineExceeded", "The deadline passed.")
+        .Broken => ("protocol-failed", "ProtocolFailed", "The activity protocol was broken.")
+    }
+    a.error_record(kind, Failure {
+        code: kind.clone(), name: name.clone(), message: message.clone(), details: object([])
+    })?
+}
+
+priv fn Attempt.error_record(a: Attempt, kind: str, failure: Failure) -> std.bytes.Bytes fails { Invalid } {
+    let error = object([
+        ("code", text(failure.code)), ("name", text(failure.name)),
+        ("message", text(failure.message)), ("details", failure.details.clone()),
+    ])
+    check_error(error)?
+    a.record(kind, [("error", move error)])?
+}
+
+// The next frame this attempt would send.
+priv fn Attempt.record(a: Attempt, kind: str, move members: Vec<(str, std.json.Value)>) -> std.bytes.Bytes fails { Invalid } {
+    members.push(("protocol", text("wharfie.activity")))
+    members.push(("protocolVersion", std.json.Value.from_u64(1)))
+    members.push(("type", text(kind)))
+    members.push(("attemptId", text(a.id)))
+    members.push(("sequence", std.json.Value.from_u64(a.sequence + 1)))
+    frame(object(move members))?
+}
+
+priv fn frame(message: std.json.Value) -> std.bytes.Bytes fails { Invalid } {
+    let body = canonical(message)?
+    if body.len() > MAX_BODY { fail Invalid {} }
+    let out = std.bytes.Bytes.with_capacity(PREFIX + body.len())
+    out.push_u32_be(body.len().to_u32())
+    out.push_str(body)
+    out
+}
+
+// Waits until stdout has room. Keeps taking host bytes meanwhile, so neither side can deadlock the
+// other.
+priv fn Attempt.room(mut a: Attempt) needs { std.os.Libc } {
+    loop {
+        let (_, room) = a.pump(true, -1)
+        if room { return }
+    }
+}
+
+// Sends a whole frame. Callers wait for `room`, check for an interruption and then call this. One
+// that lands after the check can't be honored: the first byte may be out already, and a frame that
+// has started must be finished.
+priv fn Attempt.send(mut a: Attempt, bytes: [u8]) needs { std.os.Libc } {
+    a.sequence += 1
+    let sent: u64 = 0
+    loop {
+        // Linux never blocks a write this small on a pipe that polls writable, so the SDK can
+        // leave O_NONBLOCK alone on a description it may share.
+        let end = std.num.min(sent + 4096, bytes.len())
+        try {
+            sent += std.os.Libc.write(a.output, bytes[sent..end])?.to_u64()
+        } catch {
+            std.os.Errno { code } => retry(code)
+        }
+        if sent == bytes.len() { return }
+        a.room()
+    }
+}
+
+// Moves descriptor `fd` where a child can't inherit it. /dev/null takes the place of stdin, and
+// stderr that of stdout.
+priv fn take(fd: i32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    let own = std.os.Libc.fcntl(fd, F_DUPFD_CLOEXEC, 3)?
+    std.os.close(std.os.from_raw(fd))?
+    // Each of these returns the lowest free descriptor, which is the one just closed.
+    let _ = if fd == 0 {
+        std.os.Libc.open("/dev/null", std.os.O_RDONLY, 0u32)?
+    } else {
+        std.os.Libc.fcntl(2, F_DUPFD, fd)?
+    }
+    own
+}
+
+// Waits for host bytes and, if `writing`, for room in stdout. Reads at most once. Returns whether
+// more could be waiting, because it read something or was interrupted, and whether there is room.
+priv fn Attempt.pump(mut a: Attempt, writing: bool, timeout: i32) -> (bool, bool) needs { std.os.Libc } {
+    let fds = std.os.poll_batch(if a.eof { -1 } else { a.input }, std.os.POLLIN)
+    fds.items[1] = std.os.PollFd {
+        fd: if writing { a.output } else { -1 }, events: std.os.POLLOUT, revents: 0
+    }
+    let again = false
+    let room = false
+    try {
+        let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(2), timeout)?
+        room = fds.items[1].revents != 0
+        if fds.items[0].revents != 0 { again = a.read_input() }
+    } catch {
+        std.os.Errno { code } => {
+            retry(code)
+            again = true
+        }
+    }
+    (again, room)
+}
+
+// Reads stdin once. Returns whether more could be waiting.
+priv fn Attempt.read_input(mut a: Attempt) -> bool needs { std.os.Libc } {
+    try {
+        let space = a.chunk.slice_mut(0, CHUNK)
+        let read = std.os.Libc.read(a.input, mut space)?.to_u64()
+        // One whole frame is all the host may send now. Drop anything far beyond it, but keep
+        // reading: the host may not take our frame until it has written all of its own. What the
+        // inbox has by then is already too long to be valid.
+        if a.inbox.len() <= PREFIX + MAX_BODY { a.inbox.push_bytes(a.chunk.view_range(0, read)) }
+        a.eof = read == 0
+        read > 0
+    } catch {
+        std.os.Errno { code } => {
+            if interrupted_call(code) {
+                true
+            } else {
+                // A cancel may be lost, so no result can be trusted. Stdout still works.
+                a.stopped = .Some(.Broken)
+                a.eof = true
+                false
+            }
+        }
+    }
+}
+
+priv fn interrupted_call(code: i32) -> bool {
+    code == std.os.EINTR || code == std.os.EAGAIN
+}
+
+// Returns if the caller should make the failed call again. There is no one left to report a broken
+// stdout to, so that ends the process.
+priv fn retry(code: i32) needs { std.os.Libc } {
+    if !interrupted_call(code) { std.os.exit(1) }
+}
+
+// Where the frame at the front of the inbox ends, once all of it has arrived. A bad length fails
+// on the prefix alone.
+priv fn Attempt.frame_end(a: Attempt) -> Option<u64> fails { Invalid } {
+    if a.inbox.len() < PREFIX { return .None }
+    let size = std.bytes.load_u32_be(a.inbox, 0).to_u64()
+    if size == 0 || size > MAX_BODY { fail Invalid {} }
+    if a.inbox.len() < PREFIX + size { .None } else { .Some(PREFIX + size) }
+}
+
+// After the start the host may send one matching cancel and nothing else. It sends one only if it
+// accepted it before the deadline, so a cancel still wins after the SDK has seen the clock run out.
+priv fn Attempt.read_control(mut a: Attempt) {
+    let cancelled = a.stopped is .Some(.Cancelled)
+    if a.inbox.is_empty() || a.stopped is .Some(.Broken) { return }
+    let valid = try {
+        let end = a.frame_end()?
+        if end is .None && !a.eof && !cancelled { return }
+        if cancelled || end != .Some(a.inbox.len()) { fail Invalid {} }
+        check_cancel(a.inbox.view_range(PREFIX, a.inbox.len()), a.id)?
+        true
+    } catch { Invalid {} => false }
+    a.stopped = .Some(if valid { .Cancelled } else { .Broken })
+    a.inbox.clear()
+}
+
+priv fn read_start(body: [u8]) -> Call fails { Invalid } {
+    let message = decode(body)?
+    let names: Vec<str> = [
+        "protocol", "protocolVersion", "type", "attemptId", "revisionId", "activityId", "runId",
+        "invocationId", "fencingToken", "input", "caller",
+    ]
+    let deadline: Option<u64> = .None
+    if message.get_view("deadlineUnixMs") is .Some(_) {
+        names.push("deadlineUnixMs")
+        deadline = .Some(positive(message, "deadlineUnixMs")?)
+    }
+    closed(message, names)?
+    check_envelope(message, "start")?
+    let fence = string(message, "fencingToken")?
+    if fence.len() == 0 || fence.len() > 512 { fail Invalid {} }
+    if canonical(field(message, "caller")?)? != r#"{"metadata":{}}"# { fail Invalid {} }
+    let input = field(message, "input")?
+    if !within(input, AUTHORED_DEPTH) { fail Invalid {} }
+    Call {
+        activity: identifier(message, "activityId")?,
+        revision_id: typed_id(message, "revisionId", "wrv1_")?,
+        run_id: typed_id(message, "runId", "wfr_")?,
+        invocation_id: typed_id(message, "invocationId", "wfi_")?,
+        attempt_id: typed_id(message, "attemptId", "wla_")?,
+        input: move input,
+        deadline_unix_ms: deadline,
+    }
+}
+
+priv fn check_cancel(body: [u8], attempt_id: str) fails { Invalid } {
+    let message = decode(body)?
+    closed(message, ["protocol", "protocolVersion", "type", "attemptId", "reason"])?
+    check_envelope(message, "cancel")?
+    if string(message, "attemptId")? != attempt_id { fail Invalid {} }
+    check_error(field(message, "reason")?)?
+}
+
+priv fn check_envelope(message: std.json.Value, kind: str) fails { Invalid } {
+    if string(message, "protocol")? != "wharfie.activity" { fail Invalid {} }
+    if positive(message, "protocolVersion")? != 1 { fail Invalid {} }
+    if string(message, "type")? != kind { fail Invalid {} }
+}
+
+// A prefix and the 43 base64url characters of a SHA-256.
+priv fn typed_id(message: std.json.Value, key: str, prefix: str) -> str fails { Invalid } {
+    let id = string(message, key)?
+    if !id.starts_with(prefix) || id.len() != prefix.len() + 43 { fail Invalid {} }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !letter && !(c >= '0' && c <= '9') && c != '_' && c != '-' { fail Invalid {} }
+    }
+    id
+}
+
+priv fn check_error(error: std.json.Value) fails { Invalid } {
+    closed(error, ["code", "name", "message", "details"])?
+    let _ = identifier(error, "code")?
+    let name = string(error, "name")?
+    if name.len() == 0 || name.len() > 512 { fail Invalid {} }
+    let _ = string(error, "message")?
+    let details = field(error, "details")?
+    if !details.is_object() || !within(details, AUTHORED_DEPTH) { fail Invalid {} }
+}

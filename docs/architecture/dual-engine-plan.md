@@ -240,7 +240,7 @@ app; test mixed handlers separately before promising mixed packages.
 | --- | --- | --- |
 | Rust | Use `wharfie-app`'s existing `App::run` without `wharfie-resident`. | Run on Blood with no Rust coordinator; retain the Node-free integrated Cargo path. |
 | JS/TS | Keep `defineApp` and bundling. Build a new framed runner with cancel delivery and deadline handling. | The [bridge](../../experiments/rust-runtime/src/worker.rs) uses temporary files, a fixed watchdog and a separate direct-effect channel. Prove TS compilation, module locking, helper cleanup and rejection of dropped declarations. |
-| Blood | Separate `sdk/blood/` from the engine. Test Blood handlers on Rust first. | Binary framing without waiting for EOF; exact JSON, cooperative cancellation and compiler drift. |
+| Blood | Separate [`sdk/blood/`](../../sdk/blood/README.md) from the engine. Test Blood handlers on Rust first. | Binary framing without waiting for EOF; exact JSON, cooperative cancellation and compiler drift. |
 | Go | `sdk/go/` binary with explicit mapper and typed handlers. | Preserve numeric spelling constraints, reject duplicate and unknown keys before decoding, keep helpers in the supervised group. |
 | Python | `sdk/python/` with pinned isolated CPython, stdlib and locked pure-Python wheels first. | No user site or host imports. Reject nonfinite numbers, duplicate keys and native wheels. Verify redistribution rights and relocation. |
 

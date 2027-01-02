@@ -1,0 +1,127 @@
+/// Test-only handler for checks.py. It does what the SDK has to refuse or contain.
+namespace misuse
+
+priv extern service Shell {
+    fn run(script: std.ffi.CStr) -> i32 = "system"
+}
+
+pub fn main() -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    match wharfie.role() {
+        .Some(.Mapper) => wharfie.reply(workflow_input(std.os.args())?)?
+        .Some(.Activity) => provide { std.os.Libc, Shell } { activity() }
+        _ => 64
+    }
+}
+
+// Takes a kind of value and how to build it. Without arguments this traps.
+priv fn workflow_input(args: Vec<str>) -> Option<std.json.Value> fails { std.sys.IoError } {
+    match args[0] {
+        "number" => .Some(number(args[1]))
+        "levels" => {
+            let value: std.json.Value = .Null
+            for _ in 0..count(args[1]) { value = wharfie.list([move value]) }
+            .Some(move value)
+        }
+        "bytes" => .Some(wharfie.text(std.text.repeat("x", count(args[1]))))
+        "delay" => delay(args[1])
+        "fail" => fail std.sys.io(std.sys.IoKind.Invalid, "misuse")
+        _ => .None
+    }
+}
+
+priv fn count(text: str) -> u64 {
+    std.num.parse_u64(text) ?? 0
+}
+
+// A number as an author could write it by hand.
+priv fn number(spelling: str) -> std.json.Value {
+    .Number { value: std.json.Number { text: spelling.clone() } }
+}
+
+// The delay, if the SDK accepts a handwritten contract that waits for it.
+priv fn delay(spelling: str) -> Option<std.json.Value> {
+    let step = wharfie.object([
+        ("id", wharfie.text("wait")), ("kind", wharfie.text("timer")), ("delayMs", number(spelling)),
+    ])
+    let plan = wharfie.object([("steps", wharfie.list([move step]))])
+    let members: Vec<(str, std.json.Value)> = [
+        ("appId", wharfie.text("misuse")),
+        ("activities", wharfie.list([wharfie.text("late")])),
+        ("workflows", wharfie.object([("nap", move plan)])),
+    ]
+    let fixed = wharfie.m1() ?? return .None
+    if fixed is .Object { keys, values } {
+        for i in 0..keys.len() { members.push((keys[i].clone(), values[i].clone())) }
+    }
+    let _ = wharfie.describe(wharfie.object(move members)) ?? return .None
+    .Some(number(spelling))
+}
+
+priv fn activity() -> u8 needs { std.os.Libc, Shell, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    try {
+        wharfie.serve(["fault", "late", "stray", "texts"]) { call, mut attempt => try run(call, mut attempt) }?
+        0
+    } catch {
+        wharfie.Invalid {} => 64
+    }
+}
+
+priv fn run(call: wharfie.Call, mut attempt: wharfie.Attempt) -> std.json.Value
+    needs { std.os.Libc, Shell, std.sys.Stdio, std.sys.Clock }
+    fails { wharfie.Failure }
+{
+    if call.activity == "texts" {
+        // Log every text but the last, and return that.
+        let .List { items } = call.input.clone() else { return .Null }
+        let last = items.len() - 1
+        for i in 0..last { log(mut attempt, items[i].as_str() ?? "") }
+        return items[last].clone()
+    }
+    if call.activity == "late" { return late(call.input, mut attempt) }
+    log(mut attempt, "ready")
+    if call.activity == "fault" {
+        // Break the protocol at once, but return much later.
+        attempt.log(.Info, "fault", .Null)
+        std.sys.Clock.sleep(std.time.millis(1500))
+        return .Null
+    }
+    if call.activity == "stray" {
+        let _ = try std.sys.Stdio.write_out("stray")
+        // The cancel arrives during the sleep. The child must see neither it nor the SDK's pipes.
+        let status = Shell.run(c"sleep 0.5; cat; echo stray; test ! -e /proc/self/fd/3")
+        log(mut attempt, "child $status")
+    }
+    .Null
+}
+
+// Takes a list of sizes. Logs as many bytes for each but the last, then "ready". The last is for two
+// logs: one after the expiry, which the SDK must drop, and one after the cancel.
+priv fn late(input: std.json.Value, mut attempt: wharfie.Attempt) -> std.json.Value
+    needs { std.os.Libc, std.sys.Clock }
+{
+    let .List { items } = input.clone() else { return .Null }
+    let last = items.len() - 1
+    for i in 0..last { log(mut attempt, filler(items[i])) }
+    let tail = filler(items[last])
+    log(mut attempt, "ready")
+    // Ignore the expiry for a second, in case a cancel was on its way.
+    while attempt.wait(60000) is .None {}
+    log(mut attempt, "late$tail")
+    for _ in 0..100 {
+        if attempt.wait(0) is .Some(.Cancelled) { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    log(mut attempt, "cleanup$tail")
+    .Null
+}
+
+priv fn filler(size: std.json.Value) -> str {
+    std.text.repeat("x", size.as_u64() ?? 0)
+}
+
+priv fn log(mut attempt: wharfie.Attempt, message: str) needs { std.os.Libc, std.sys.Clock } {
+    attempt.log(.Info, message, wharfie.object([]))
+}

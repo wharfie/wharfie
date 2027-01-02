@@ -1,0 +1,154 @@
+/// The example's activities, with the journal the SDK kit watches them through.
+namespace handler
+
+priv extern service Fixture {
+    fn helper() -> i32 = "example_helper"
+}
+
+priv fn run(call: wharfie.Call, mut attempt: wharfie.Attempt) -> std.json.Value
+    needs { std.os.Libc, Fixture, std.sys.Env, std.sys.Fs, std.sys.Clock }
+    fails { wharfie.Failure }
+{
+    try {
+        mark("entries", [("activityId", wharfie.text(call.activity)), ("attemptId", wharfie.text(call.attempt_id))])?
+        match call.activity {
+            "capture" => fingerprint(call.input)?
+            "verify" => {
+                let current = fingerprint(call.input)?
+                let stable = canonical(current)? == canonical(call.input)?
+                wharfie.object([
+                    ("original", call.input.clone()),
+                    ("current", move current),
+                    ("stable", .Bool { value: stable }),
+                ])
+            }
+            "burst" => {
+                let .List { items } = call.input.get("logs") ?? .Null else { fail bad_input() }
+                for i in 0..items.len() {
+                    attempt.log(.Info, xs(items[i])?, wharfie.object([]))
+                }
+                wharfie.text(xs(call.input.get("tail") ?? .Null)?)
+            }
+            "canonical" => wharfie.text(canonical(call.input)?)
+            "echo" => call.input.clone()
+            "note" => {
+                attempt.log(.Info, "approved", call.input)
+                call.input.clone()
+            }
+            "pause" => pause(call, mut attempt)
+            "write" => write(call, mut attempt)?
+            _ => fail bad_input()
+        }
+    } catch {
+        std.sys.IoError { .. } => fail wharfie.Failure {
+            code: "io-error",
+            name: "IoError",
+            message: "A file operation failed.",
+            details: wharfie.object([]),
+        }
+        _ => ?
+    }
+}
+
+// `fail` always answers this.
+priv fn bad_input() -> wharfie.Failure {
+    wharfie.Failure {
+        code: "bad-input",
+        name: "InputError",
+        message: "bad input",
+        details: wharfie.object([("at", std.json.Value.from_u64(2))]),
+    }
+}
+
+priv fn canonical(value: std.json.Value) -> str fails { wharfie.Failure } {
+    wharfie.canonical(value) ?? fail bad_input()
+}
+
+priv fn fingerprint(input: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, wharfie.Failure } {
+    let .Str { value: path } = input.get("path") ?? .Null else { fail bad_input() }
+    let bytes = std.sys.Fs.read(path)?
+    wharfie.object([
+        ("path", wharfie.text(path)),
+        ("bytes", std.json.Value.from_u64(bytes.len())),
+        ("sha256", wharfie.text(std.enc.hex_str(std.crypto.sha256(bytes)))),
+    ])
+}
+
+priv fn xs(count: std.json.Value) -> str fails { wharfie.Failure } {
+    std.text.repeat("x", count.as_u64() ?? fail bad_input())
+}
+
+priv fn pause(call: wharfie.Call, mut attempt: wharfie.Attempt) -> std.json.Value
+    needs { std.os.Libc, std.sys.Clock }
+{
+    let deadline = call.deadline_unix_ms ?? 0
+    let how = if call.input is .Str { value } { value.clone() } else { "" }
+    if how == "return" {
+        sleep_until(deadline + 25)
+        return wharfie.text("finished")
+    }
+    if how != "expire" {
+        let filler = if how == "pressure" { std.text.repeat("x", 65536) } else { "" }
+        attempt.log(.Info, "ready$filler", wharfie.object([]))
+    }
+    let why = loop {
+        if attempt.wait(60000) is .Some(why) { break why }
+    }
+    if why == .Cancelled {
+        if how == "across" { sleep_until(deadline) }
+        attempt.log(.Info, "cleanup", wharfie.object([]))
+    }
+    .Null
+}
+
+priv fn sleep_until(unix_ms: u64) needs { std.sys.Clock } {
+    loop {
+        let now = (std.sys.Clock.wall().ns / 1000000).to_u64()
+        if now >= unix_ms { return }
+        std.sys.Clock.sleep(std.time.millis((unix_ms - now).to_i64()))
+    }
+}
+
+// The effect is not idempotent, so a host that loses this process can't know if it happened.
+priv fn write(call: wharfie.Call, mut attempt: wharfie.Attempt) -> std.json.Value
+    needs { std.os.Libc, Fixture, std.sys.Env, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, wharfie.Failure }
+{
+    attempt.log(.Info, "before", wharfie.object([]))
+    if held(mut attempt, "hold-before")? { return .Null }
+    mark("destination", [("attemptId", wharfie.text(call.attempt_id)), ("value", call.input.clone())])?
+    if std.sys.Fs.exists(witness("hold-after"))? {
+        mark("helper", [("pid", std.json.Value.from_u64(Fixture.helper().to_u64()))])?
+    }
+    attempt.log(.Info, "after", wharfie.object([]))
+    let _ = held(mut attempt, "hold-after")?
+    wharfie.text("posted")
+}
+
+// Waits for the kit to remove `gate`. True if the attempt was interrupted first.
+priv fn held(mut attempt: wharfie.Attempt, gate: str) -> bool
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    while std.sys.Fs.exists(witness(gate))? {
+        if attempt.wait(20) is .Some(_) { return true }
+    }
+    false
+}
+
+priv fn witness(name: str) -> str needs { std.sys.Env } {
+    let directory = std.sys.Env.var("WHARFIE_SETTING_WITNESS") ?? "."
+    "$directory/$name"
+}
+
+// Appends and syncs one compact row.
+priv fn mark(journal: str, move row: Vec<(str, std.json.Value)>)
+    needs { std.sys.Env, std.sys.Fs }
+    fails { std.sys.IoError, wharfie.Failure }
+{
+    let line = canonical(wharfie.object(move row))?
+    let fd = std.sys.Fs.open(witness(journal), .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "$line\n")?
+    std.sys.Fs.sync(fd, .Ordered)?
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "compiler"
+    entry: "compiler.main"
+    deps: [Dep { name: "wharfie", allow_ffi: true }, Dep { name: "app" }]
+}
