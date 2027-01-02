@@ -314,10 +314,13 @@ impl Pipes {
         scratch.ready()?;
         let (mut child, started, delivery) = if let Some((release, delivery)) = launch {
             let now = monotonic()?;
+            // The owner's reader excludes a takeover only until it gives
+            // up on our launch ACK. A guard paused after receipt must not
+            // load the activity once a replacement may have committed.
             ensure!(
                 release <= delivery.received
                     && delivery.received - release <= Duration::from_millis(250)
-                    && now < release + PATIENCE,
+                    && now < release + GRACE,
                 "expired grant"
             );
             let child = command.spawn()?;
@@ -1390,6 +1393,39 @@ pub(crate) mod tests {
         assert!(fs::read_dir(&scratch.path)?.next().is_none());
         assert!(scratch.remove().is_err());
         fs::remove_dir(&scratch.path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_late_grant_or_launch_never_loads_the_activity() -> Result<()> {
+        // A grant that was already old on receipt, then one that arrived
+        // at once at a guard paused until its owner stopped waiting.
+        let late = Duration::from_millis(251);
+        for (age, transit) in [(late, late), (GRACE, Duration::ZERO)] {
+            let dir = tempfile::tempdir()?;
+            let marker = dir.path().join("loaded");
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-ec")
+                .arg(r#": > "$1""#)
+                .arg("late-activity")
+                .arg(&marker);
+            let pipes = Pipes::new(cmd, true)?;
+            let path = pipes.scratch.path.clone();
+            let (owner, mut channel) = UnixStream::pair()?;
+            drop(owner);
+            let mut transcript = tempfile::tempfile()?;
+            let release = monotonic()? - age;
+            let delivery = Delivery {
+                received: release + transit,
+                channel: &mut channel,
+                frame: vec![1, 2],
+                transcript: &mut transcript,
+                attempt: "a",
+            };
+            let error = pipes.run(Some((release, delivery)), None).unwrap_err();
+            ensure!(error.to_string() == "expired grant", "{error:#}");
+            ensure!(!marker.try_exists()? && !path.try_exists()?);
+        }
         Ok(())
     }
 
