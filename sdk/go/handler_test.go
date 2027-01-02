@@ -30,7 +30,7 @@ func TestMain(m *testing.M) {
 
 // Nothing can guard what runs before main.
 func init() {
-	if os.Getenv("WHARFIE_NATIVE_MODE") == "mapper" && os.Args[1] == "init" {
+	if os.Getenv("WHARFIE_NATIVE_MODE") != "" && len(os.Args) > 1 && os.Args[1] == "init" {
 		panic("in an init function")
 	}
 }
@@ -151,6 +151,10 @@ var odd = map[string]Activity{
 		return nil, exec.Command("/bin/sleep", "20").Start()
 	}),
 	"panic": act(func(context.Context, *Call) (any, error) { panic("secret") }),
+	"fatal": act(func(context.Context, *Call) (any, error) {
+		new(sync.Mutex).Unlock()
+		return nil, nil
+	}),
 	"goroutine": act(func(context.Context, *Call) (any, error) {
 		go panic("in the author's goroutine")
 		select {}
@@ -163,7 +167,7 @@ func TestActivityProcess(t *testing.T) {
 		frames string
 	}{
 		"stray": {0, "completed 1 0"}, "child": {0, "completed 1 null"},
-		"panic": {0, "protocol-failed 1"}, "goroutine": {2, ""},
+		"panic": {0, "protocol-failed 1"}, "goroutine": {2, ""}, "fatal": {2, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			stdout, stderr, status := answer(t, "activity", startFrame(name, nil, time.Time{}, nil))
@@ -194,6 +198,7 @@ func TestRoles(t *testing.T) {
 	}{
 		"cli": {"cli", []string{"a", "b"}, 2}, "unknown": {"worker", nil, statusInvalid},
 		"activity-arguments": {"activity", []string{"extra"}, statusInvalid},
+		"activity-init":      {"activity", []string{"init"}, 2},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if stdout, _, status := answer(t, test.role, start, test.args...); status != test.status || len(stdout) > 0 {

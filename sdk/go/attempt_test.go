@@ -505,8 +505,11 @@ func TestOutcomes(t *testing.T) {
 		"failure":   {fails(fmt.Errorf("wrapped: %w", &Failure{Code: "no-luck"})), "failed 1 no-luck"},
 		"bad-code":  {fails(&Failure{Code: "No luck"}), "protocol-failed 1"},
 		"long-name": {fails(&Failure{Code: "x", Name: strings.Repeat("x", 513)}), "protocol-failed 1"},
-		"not-utf8":  {returns("\xff"), "protocol-failed 1"},
-		"levels":    {returns(levels(maxNesting + 1)), "protocol-failed 1"},
+		"deep-details": {
+			fails(&Failure{Code: "x", Details: map[string]any{"x": levels(maxNesting)}}), "protocol-failed 1",
+		},
+		"not-utf8": {returns("\xff"), "protocol-failed 1"},
+		"levels":   {returns(levels(maxNesting + 1)), "protocol-failed 1"},
 		"input": {Typed(func(context.Context, *Call, point) (any, error) {
 			t.Error("entered with an invalid input")
 			return nil, nil
@@ -669,6 +672,11 @@ func TestStartRefuses(t *testing.T) {
 // The host's next frame is already here, so the activity must not start.
 func TestDecidedBeforeTheActivity(t *testing.T) {
 	late := time.Now().Add(-time.Second)
+	because := func(name string, message, detail any) []byte {
+		return cancelFrame(map[string]any{"reason": map[string]any{
+			"code": "stop", "name": name, "message": message, "details": map[string]any{"x": detail},
+		}})
+	}
 	for name, test := range map[string]struct {
 		deadline time.Time
 		later    []byte
@@ -684,6 +692,9 @@ func TestDecidedBeforeTheActivity(t *testing.T) {
 		"extra":          {time.Time{}, cancelFrame(map[string]any{"extra": 1}), "protocol-failed 1"},
 		"version":        {time.Time{}, cancelFrame(map[string]any{"protocolVersion": 2}), "protocol-failed 1"},
 		"reason":         {time.Time{}, cancelFrame(map[string]any{"reason": nil}), "protocol-failed 1"},
+		"reason-name":    {time.Time{}, because("", "", nil), "protocol-failed 1"},
+		"reason-message": {time.Time{}, because("Stop", 1, nil), "protocol-failed 1"},
+		"reason-levels":  {time.Time{}, because("Stop", "", levels(maxNesting)), "protocol-failed 1"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newHost(t)
@@ -710,6 +721,22 @@ func TestPullIsBounded(t *testing.T) {
 	a := attempt{}
 	if a.pull(flood.Fd()); len(a.inbox) <= maxBytes || len(a.inbox) > 2*maxBytes {
 		t.Errorf("took %d bytes", len(a.inbox))
+	}
+}
+
+func TestHostIsGone(t *testing.T) {
+	h := newHost(t)
+	if err := h.stdout.Close(); err != nil {
+		t.Fatal(err)
+	}
+	h.begin(act(func(_ context.Context, call *Call) (any, error) {
+		if err := call.Log(Info, "entry", nil); err == nil {
+			t.Error("logged to nobody")
+		}
+		return "x", nil
+	}), time.Time{})
+	if <-h.done; h.status != statusCrash {
+		t.Errorf("status %d", h.status)
 	}
 }
 

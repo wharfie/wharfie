@@ -138,7 +138,7 @@ role. Do nothing there that belongs to an activity.
 
 - Pass `ctx` on and check it during long work. Once it ends, your result no longer
   matters. Only if `context.Cause(ctx)` is `wharfie.ErrCancelled` is there time to
-  clean up, so finish within a few seconds. Otherwise return at once. The SDK can't
+  clean up, and the contract gives you five seconds. Otherwise return at once. The SDK can't
   stop your code. The host kills it instead, and then can't tell what it did.
 - Return a `*wharfie.Failure` for an error that the host should record. For any other
   error the host gets a fixed message, and the text goes to stderr.
