@@ -815,6 +815,28 @@ mod tests {
     }
 
     #[test]
+    fn damage_found_outside_replay_is_not_unavailable_storage() {
+        for (code, class) in [
+            (ffi::SQLITE_CORRUPT, "INTEGRITY"),
+            (ffi::SQLITE_CORRUPT_INDEX, "INTEGRITY"),
+            (ffi::SQLITE_NOTADB, "INTEGRITY"),
+            (ffi::SQLITE_IOERR_READ, "IO"),
+            (ffi::SQLITE_BUSY, "IO"),
+            (ffi::SQLITE_FULL, "IO"),
+        ] {
+            let failure = || {
+                let error = rusqlite::Error::SqliteFailure(ffi::Error::new(code), None);
+                anyhow::Error::from(error)
+            };
+            // A timer or ready-queue query adds no class of its own.
+            assert_eq!(diagnostic(&failure()), (6, class));
+            // An existing class, such as a failed commit, still decides.
+            let classified = failure().context(Refusal::Io);
+            assert_eq!(diagnostic(&classified), (6, "IO"));
+        }
+    }
+
+    #[test]
     fn a_damaged_authority_row_is_not_unavailable_storage() -> Result<()> {
         let root = tempfile::tempdir()?;
         let (d, mut store, active) = active_store(root.path())?;

@@ -147,7 +147,8 @@ returns `6 INTEGRITY`. An ordinary read of an absent run returns
 `4 STALE_EPOCH` needs a completed comparison against a readable authority
 row or a verified run. `Authority::read` and `require_fence` classify a
 failed read themselves: unavailable storage is `6 IO`; `SQLITE_CORRUPT`,
-`SQLITE_NOTADB`, a negative epoch or a damaged run is `6 INTEGRITY`. Never
+`SQLITE_NOTADB`, a negative epoch or a damaged run is `6 INTEGRITY`. The
+final `diagnostic` applies the same rule to an unclassified query. Never
 attach `Refusal::Stale` as context to a query. The stale-binding cuts count
 a rejection only when that comparison is its root cause.
 
