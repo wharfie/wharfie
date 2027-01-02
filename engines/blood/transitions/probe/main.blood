@@ -242,6 +242,17 @@ priv fn reopened(root: str, app: stage.Stage, now: i64) needs { ledger.Os, ledge
     fail bad()
 }
 
+// The claim is committed and the clock is behind its timer's fire. Any
+// other outcome, including a lost slot, goes back to the caller.
+priv fn early_start(store: ledger.Store, app: stage.Stage, claim: ledger.Ticket, now: i64) needs { ledger.Os, ledger.Sql } fails { ledger.Error } {
+    try {
+        let _ = ledger.start_attempt(store, app, claim, now)?
+        fail bad()
+    } catch {
+        e => { if e.code != "CLOCK_BEHIND" { fail e } }
+    }
+}
+
 priv fn once(store: ledger.Store, app: stage.Stage, token: ledger.Owner, mode: str, now: i64) needs { ledger.Os, ledger.Sql, guard.Os, stage.Files, std.sys.Stdio } fails { ledger.Error, stage.Error, std.sys.IoError } {
     let work = ledger.poll_work(store, app, token, now)?
     if mode == "work" {
@@ -269,11 +280,22 @@ priv fn once(store: ledger.Store, app: stage.Stage, token: ledger.Owner, mode: s
     let h = guard.prepare(app, ledger.spool(store, app, token)?, guard.settings()?)?
     defer { let _ = guard.cleanup(mut h) }
     pause(mode, "prepared")?
-    let claim = ledger.claim(store, app, token, work, h, now)?
+    let sample = if mode == "early-claim" { now - 1 } else { now }
+    let claim = ledger.claim(store, app, token, work, h, sample)?
     pause(mode, "claimed")?
     pause(mode, "backward")?
-    let sample = if mode == "backward" { now - 1 } else { now }
-    let start = ledger.start_attempt(store, app, claim, sample)?
+    if mode == "backward" { let _ = ledger.start_attempt(store, app, claim, now - 1)? }
+    if mode == "retry" || mode == "fresh-guard" {
+        early_start(store, app, claim, now - 1)?
+        pause(mode, mode)?
+        early_start(store, app, claim, now - 1)?
+    }
+    if mode == "fresh-guard" {
+        // A long wait outlives the guard. Until STARTED another can replace it.
+        if !guard.cleanup(mut h) { fail bad() }
+        h = guard.prepare(app, ledger.spool(store, app, token)?, guard.settings()?)?
+    }
+    let start = ledger.start_attempt(store, app, claim, now)?
     pause(mode, "started")?
     if mode == "altered" { altered(store, app, start, mut h)? }
     if mode == "abandon" || mode == "altered" {

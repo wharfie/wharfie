@@ -37,7 +37,7 @@ FILES = json.loads((CONTRACT / "timer-replay-01.json").read_bytes())["files"]
 def checked(mode, p, out, err, error=None):
     # Report fixed classifications only. In particular no witness stderr.
     safe = ("STALE_EPOCH", "INTEGRITY", "WRONG_STORE", "IO", "CONTROL", "OWNER_ACTIVE",
-            "NOT_FOUND", "foreign-attempt")
+            "NOT_FOUND", "CLOCK_BEHIND", "foreign-attempt")
     actual = next((v for v in safe if err == (v + "\n").encode()), "other")
     assert p.returncode == int(error is not None), (mode, p.returncode, actual, len(out), len(err))
     assert err == ((error + "\n").encode() if error else b""), (mode, error, actual)
@@ -627,19 +627,122 @@ def draining_owner(c):
     assert c.rows("SELECT fired FROM timers") == [(None,)]
 
 
-def backward(c):
+def behind_poll(c):
+    # Every timer fires at D + 1, then the clock reads D. The lower run ID
+    # would be selected first, but its activity follows that fire.
+    first, second = sorted(("check", "peer"), key=lambda name: ids(c.spec, name)[2])
+    admit_named(c, first)
+    assert c.call("acquire") == "ACTIVE 2" and c.call("run", S) == "WAITING 4"
+    c.call("fire", D + 1)
+    admit_named(c, second)
+    assert c.call("work", D + 1) == "ACTIVITY 5 -1"
+    assert c.call("work", D) == "ACTIVITY 1 -1"
+    assert c.call("run", D) == "WAITING 4"  # the other run keeps going
+    later = D + (D - S)
+    assert c.call("work", D) == f"TIMER 4 {later}"
+    assert c.call("work", D + 1) == "ACTIVITY 5 -1"
+    assert c.call("run", D + 1) == "COMPLETED 8"
+    assert c.rows("SELECT run,due,fired FROM timers ORDER BY rowid") == [
+        (ids(c.spec, first)[2], D, D + 1), (ids(c.spec, second)[2], later, None)]
+
+
+def behind_alone(c):
+    c.waiting()
+    c.call("fire", D + 1)
+    assert c.call("work", D) == "EMPTY 0 -1"
+    c.refused("run", D, error="CONTROL")  # the probe found nothing to claim
+    assert c.call("work", D + 1) == "ACTIVITY 5 -1"
+    assert c.call("run", D + 1) == "COMPLETED 8"
+
+
+def behind_claim(c):
+    c.waiting()
+    c.call("fire", D + 1)
+    before = contents(c.root)[DB]
+    c.call("early-claim", D + 1, error="CLOCK_BEHIND")  # polled at D + 1, claimed at D
+    assert contents(c.root)[DB] == before and not (c.root / (DB + "-journal")).exists()
+    assert c.call("inspect") == "READY 5 ACTIVE 2"
+    assert c.rows("SELECT generation FROM invocations WHERE ordinal=2") == [(0,)]
+    assert c.call("run", D + 1) == "COMPLETED 8"
+    assert c.rows("SELECT generation FROM invocations WHERE ordinal=2") == [(1,)]
+
+
+def behind_start(c, takeover):
     c.waiting()
     c.call("fire", D + 1)
     with c.paused("backward", D + 1) as resume:
         assert c.call("inspect") == "CLAIMED 6 ACTIVE 2"
-        before = c.db.read_bytes()
-        resume("INTEGRITY")  # STARTED sample at D, one ms before the late fire
-        assert c.db.read_bytes() == before
-    assert c.rows("SELECT status,start FROM attempts WHERE rowid=2") == [("CLAIMED", None)]
+        if takeover:
+            assert c.call("replace", D) == "ACTIVE 3"
+        before = contents(c.root)[DB]
+        # The start samples D. A lost slot must win over the early clock, or
+        # a replaced worker would go on waiting.
+        resume("STALE_EPOCH" if takeover else "CLOCK_BEHIND")
+        assert contents(c.root)[DB] == before and not (c.root / (DB + "-journal")).exists()
     assert len((c.witness / "init").read_text().splitlines()) == 1
-    assert c.call("replace", D + 1) == "ACTIVE 3"
+    if not takeover:
+        assert c.rows("SELECT status,start FROM attempts WHERE rowid=2") == [("CLAIMED", None)]
+        assert c.call("replace", D) == "ACTIVE 3"
     assert c.call("inspect") == "READY 7 ACTIVE 3"
     assert c.snapshot()["timer"]["firedAtUnixMs"] == D + 1
+    assert c.call("work", D) == "EMPTY 0 -1"
+    assert c.call("run", D + 1) == "COMPLETED 10"
+
+
+def behind_history(c):
+    # Replay applies the rule to STARTED alone. Before claim had this check,
+    # a store could record CLAIMED ahead of the fire: that stays readable.
+    c.waiting()
+    c.call("fire", D + 1)
+    with c.paused("started", D + 1) as resume:
+        resume(kill=True)
+    [(fire, *_), *rows] = c.rows("SELECT seal,kind,session,body FROM events WHERE seq>4 ORDER BY seq")
+    [(start,)] = c.rows("SELECT start_digest FROM attempts WHERE rowid=2")
+
+    def reseal(*times):
+        previous, changes = fire, []
+        for at, seq, extra, (seal, kind, session, body) in zip(times, (6, 7), ("", start), rows, strict=True):
+            operation = seal.split(":")[0]
+            fields = (previous, operation, str(seq), kind, str(at), "2", session, "verify", "2", body, extra)
+            previous = operation + ":" + digest("\0".join(fields).encode())
+            changes.append((at, previous, seq))
+        return changes
+
+    assert [seal for _, seal, _ in reseal(D + 1, D + 1)] == [row[0] for row in rows]
+    change = "UPDATE events SET observed=?,seal=? WHERE seq=?"
+    damage(c, [("early-start", change, reseal(D + 1, D)[1])])
+    with closing(sqlite3.connect(c.db)) as conn:  # its only worker is dead
+        for values in reseal(D, D + 1):
+            assert conn.execute(change, values).rowcount == 1
+        conn.commit()
+    assert [event["observedAtUnixMs"] for event in c.snapshot()["events"][4:]] == [D + 1, D, D + 1]
+    assert c.call("replace") == "ACTIVE 3"
+    assert c.call("inspect") == "UNCERTAIN 8 ACTIVE 3"
+
+
+def retried_start(c, mode, takeover=False):
+    # The probe's start at D is refused once before this pause and again
+    # after it. Then the same ticket starts at D + 1.
+    c.waiting()
+    c.call("fire", D + 1)
+    with c.paused(mode, D + 1) as resume:
+        assert c.call("inspect") == "CLAIMED 6 ACTIVE 2"
+        assert c.rows("SELECT status,start FROM attempts WHERE rowid=2") == [("CLAIMED", None)]
+        if takeover:
+            assert c.call("replace", D + 1) == "ACTIVE 3"
+            before = contents(c.root)[DB]
+            resume("STALE_EPOCH")
+            assert contents(c.root)[DB] == before
+        else:
+            assert resume() == "COMPLETED 8"
+    assert not list((c.root / "guard").iterdir())
+    assert (c.witness / "synced").read_bytes() == (b"\1" if takeover else b"\1\1")
+    if takeover:
+        assert c.call("inspect") == "READY 7 ACTIVE 3"
+        assert c.call("run", D + 1) == "COMPLETED 10"
+    else:
+        assert c.rows("SELECT observed FROM events WHERE kind='STARTED' ORDER BY rowid") == [(S,), (D + 1,)]
+        assert c.rows("SELECT generation FROM invocations WHERE ordinal=2") == [(1,)]
 
 
 def overflow_boundary(c, delta):
@@ -2253,7 +2356,15 @@ if __name__ == "__main__":
     exercise("six altered timer candidates then one exact fire", candidates)
     exercise("altered start refused at release without delivery", altered)
     exercise("draining owner refused for the slot and a due timer", draining_owner)
-    exercise("backward STARTED sample after late fire", backward)
+    exercise("clock behind a fire at poll: another run's activity proceeds", behind_poll)
+    exercise("clock behind a fire at poll: nothing claimed until it catches up", behind_alone)
+    exercise("clock behind a fire at claim: no generation, no write", behind_claim)
+    exercise("clock behind a fire at start: no write", behind_start, False)
+    exercise("clock behind a fire at start after takeover: lost slot reported first", behind_start, True)
+    exercise("replay refuses an early STARTED and keeps an early CLAIMED", behind_history)
+    exercise("same ticket and guard start once the clock catches up", retried_start, "retry")
+    exercise("same ticket starts with a replacement guard", retried_start, "fresh-guard")
+    exercise("takeover fences a start that was waiting for the clock", retried_start, "retry", True)
     for delta in (-1, 0):
         exercise(f"timer due at MAX_SAFE{delta:+d} survives takeover and fires", overflow_boundary, delta)
     for mode in ("reported", "stale", "mismatches"):

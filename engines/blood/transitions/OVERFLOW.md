@@ -70,7 +70,8 @@ Measure only what that step selects. A larger output that a later step
 ignores changes nothing. A selector that cannot be resolved, or a value
 that cannot be encoded, is still `INTEGRITY`. The guard applies the same
 limit to the start body. Without this decision the run would enter READY
-and every later attempt would fail to start.
+and every later attempt would fail to start. A development store already
+holding such a READY run fails verification. M1 uses fresh, disposable roots.
 
 The controls return a string of two-byte characters from `capture`, for
 `verify` to select directly and after a timer. At the limit `verify` runs

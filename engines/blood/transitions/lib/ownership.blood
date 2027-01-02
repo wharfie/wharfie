@@ -80,9 +80,11 @@ priv fn no_work(kind: str) -> Work {
 
 // Each kind is one contiguous range of the index, already in this order.
 // Only a timer has a due time, so activities simply follow their run IDs.
-priv fn earliest(db: Db, app: stage.Stage, kind: str) -> Work needs { Sql } fails { Error } {
-    let q = query(db, "SELECT run,head,continuation,target,due FROM work INDEXED BY eligible WHERE app=?1 AND revision=?2 AND kind=?3 ORDER BY due,run LIMIT 1",
-        [t(app.app_id), t(app.revision_id), t(kind)])?
+// It cannot show that a run's last timer fired after this sample. Passing
+// over each such activity costs one primary-key lookup in timers.
+priv fn earliest(db: Db, app: stage.Stage, kind: str, now: i64) -> Work needs { Sql } fails { Error } {
+    let q = query(db, "SELECT run,head,continuation,target,due FROM work INDEXED BY eligible WHERE app=?1 AND revision=?2 AND kind=?3 AND NOT EXISTS (SELECT 1 FROM timers WHERE timers.run=work.run AND timers.fired>?4) ORDER BY due,run LIMIT 1",
+        [t(app.app_id), t(app.revision_id), t(kind), n(now)])?
     defer { let _ = Sql.finish(q) }
     if !row(q)? { return no_work("EMPTY") }
     let id = text(q, 3)?
@@ -97,8 +99,10 @@ priv fn earliest(db: Db, app: stage.Stage, kind: str) -> Work needs { Sql } fail
 /// Locate the next candidate in the eligibility index. ADR 0019: a runnable
 /// activity is eligible now and a timer from its due time. So a timer due by
 /// this sample goes first. A later one never holds up an activity; it is
-/// returned to wait for when nothing is runnable. Polling is read-only and
-/// the sample grants nothing: fire rechecks its own under the fence.
+/// returned to wait for when nothing is runnable. If the clock has stepped
+/// back behind a fire, the activity after it is not runnable at this sample.
+/// Polling is read-only and the sample grants nothing: fire, claim and
+/// start_attempt each recheck their own under the fence.
 pub fn poll_work(store: Store, app: stage.Stage, token: Owner, now: i64) -> Work needs { Os, Sql } fails { Error } {
     begin_read(store, app)?
     defer { rollback(store.db) }
@@ -108,9 +112,9 @@ pub fn poll_work(store: Store, app: stage.Stage, token: Owner, now: i64) -> Work
     // A live admission can be runnable beside another run's RECOVERY row.
     // The single in-flight slot fences selection across the whole store.
     if recovery_run(store.db)? != "" { fail stale() }
-    let timer = earliest(store.db, app, "TIMER")?
+    let timer = earliest(store.db, app, "TIMER", now)?
     if timer.kind == "TIMER" && timer.due <= now { return timer }
-    let activity = earliest(store.db, app, "ACTIVITY")?
+    let activity = earliest(store.db, app, "ACTIVITY", now)?
     if activity.kind == "ACTIVITY" { return activity }
     timer
 }

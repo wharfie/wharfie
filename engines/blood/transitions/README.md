@@ -73,7 +73,9 @@ worker's POSIX locks. The guard child drops the database descriptor before exec.
    queued an activity on another run. Timers due by the sample `now` come
    first, earliest due time first, then runnable activities by run ID.
    Only when nothing is runnable does it return a later timer, the earliest,
-   to wait for. The result includes the exact `head`, `target_id` and `due`
+   to wait for. If the clock reads earlier than a run's latest fire, its
+   next activity is not runnable yet and is passed over.
+   The result includes the exact `head`, `target_id` and `due`
    (−1 outside a timer). Wait outside SQLite, and poll again at intervals:
    another run can become runnable first. Polling changes nothing and the
    sample carries no authority.
@@ -89,9 +91,17 @@ worker's POSIX locks. The guard child drops the database descriptor before exec.
    ticket names the new generation, attempt and random fence.
    `start_attempt(store, app, claim, now)` commits the exact start, including
    input and fence, and returns the STARTED ticket. Neither call releases
-   the guard.
+   the guard. No activity starts before the fire that led to it. If the wall
+   clock steps back behind that fire, both calls return `CLOCK_BEHIND` and
+   write nothing. This code is for the worker, never operator output:
+   - From `claim`, clean up the guard and poll again.
+   - From `start_attempt`, the same ticket still holds the slot, also during
+     a drain. Retry with a fresh sample at least every 50 ms. A guard lasts
+     60 s from preparation and STARTED cannot be undone. While waiting,
+     replace an ageing guard with a newly prepared one before the next try.
+     A takeover ends the wait with `STALE_EPOCH`.
 4. **Keep that connection open** through `launch(store, app, ticket, mut h)`.
-   Supply the original unbound handle once. STARTED also installs a
+   Supply the unbound handle once. STARTED also installs a
    connection-local in-memory permission keyed by the event seal.
    `launch` spends it before `guard.bind` in a checked transaction with
    `main` in READ and only `temp` in WRITE. Require a confirmed commit of
@@ -274,8 +284,8 @@ unreadable proof returns `IO`. Either lost spend outcome forbids delivery.
 The armed probe checks the original frames and receipt at zero and two
 bytes before settling the incomplete reports as started abandonments.
 Other controls vary each reported digest, terminal, exit and transcript,
-move the start clock behind a late fire, and check [overflow](OVERFLOW.md)
-on both sides of the largest representable due time and the largest
+move the clock behind a late fire at poll, claim and start, and check
+[overflow](OVERFLOW.md) on both sides of the largest representable due time and the largest
 request. A verified capture survives an impossible successor. Two longer plans add a second timer,
 directly after the first fire and after `verify`. Each rejects a retained
 candidate for the first timer once the second is active, survives takeover,
@@ -288,6 +298,13 @@ A due timer fires while another run stays runnable. A future one never
 holds up that activity, and is returned to wait for afterwards. Two overdue
 timers fire in due order, against their run IDs. A clock that steps back
 between poll and fire cannot fire early, and the next poll still proceeds.
+
+With the clock behind a fire, poll offers another run's work, or nothing.
+Claim and start leave the database bytes alone. The same ticket then starts
+with a later sample, using its first guard or a replacement. A takeover
+still fences it. Replay refuses a STARTED event from before the fire even
+with a matching seal. It accepts such a CLAIMED event, which an earlier
+store can hold.
 
 Altered calls isolate one check each: a single field of a polled timer
 candidate, the start on a ticket at release and at settlement, or a caller

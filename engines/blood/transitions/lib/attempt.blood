@@ -34,8 +34,18 @@ priv fn pending(db: Db, app: stage.Stage, given: Ticket, status: str) -> Selecte
     move item
 }
 
+// An activity never starts before the fire that led to it, and no sample is
+// adjusted to make it so. A wall clock that stepped back is neither damage
+// nor lost authority: nothing is written, and a later sample can succeed.
+// Call this only after the fence, so a replaced worker learns that first.
+// Replay accepts an early CLAIMED. Only STARTED has this rule in history.
+priv fn caught_up(s: Track, now: i64) fails { Error } {
+    if now < s.timer.fired { fail Error { code: "CLOCK_BEHIND" } }
+}
+
 /// Preparation, including the recheck after a prepared cut, precedes even
 /// obtaining the SQLite writer. A failed preparation consumes no generation.
+/// On CLOCK_BEHIND clean up the guard and poll again.
 pub fn claim(store: Store, app: stage.Stage, token: Owner, work: Work, h: guard.Handle, now: i64) -> Ticket needs { Os, Sql, guard.Os, stage.Files } fails { Error } {
     validate_stage(app)?
     owned(store)?
@@ -47,6 +57,7 @@ pub fn claim(store: Store, app: stage.Stage, token: Owner, work: Work, h: guard.
     begin_write(store)?
     defer { rollback(store.db) }
     let item = candidate(store.db, app, token, work, "ACTIVITY")?
+    caught_up(item.track, now)?
     let fact = Fact { kind: "CLAIMED", owner: token.clone(), now, random: fresh_id()? }
     prepare_journal(store)?
     record(store.db, app, mut item.track, fact)?
@@ -55,11 +66,14 @@ pub fn claim(store: Store, app: stage.Stage, token: Owner, work: Work, h: guard.
     move result
 }
 
+/// On CLOCK_BEHIND the claim still holds the slot and only this ticket can
+/// start it. Retry with a fresh sample and a guard that has time to launch.
 pub fn start_attempt(store: Store, app: stage.Stage, claim: Ticket, now: i64) -> Ticket needs { Os, Sql } fails { Error } {
     validate_stage(app)?
     begin_write(store)?
     defer { rollback(store.db) }
     let item = pending(store.db, app, claim, "CLAIMED")?
+    caught_up(item.track, now)?
     // A copied ticket must not authorize a second guard. Keep one volatile
     // send right on this connection only. Closing it loses the right; a
     // reopened STARTED row can never mint one. No change to the main schema.
