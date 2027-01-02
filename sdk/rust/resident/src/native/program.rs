@@ -192,6 +192,54 @@ pub fn confirm_exit(group: Pid, patience: Duration) -> Result<()> {
     }
 }
 
+#[cfg(all(feature = "portable", target_os = "linux"))]
+pub(super) struct Reaped {
+    pub status: ExitStatus,
+    pub alone: bool,
+    pub timely: bool,
+}
+
+/// The portable guard is a subreaper outside the group. Keep the leader
+/// waitable until signalling is over. An expired observation can never
+/// settle, but is not permission to stop at the first empty waitpid.
+#[cfg(all(feature = "portable", target_os = "linux"))]
+pub(super) fn reap_group(child: &mut Child, deadline: Instant) -> Result<Reaped> {
+    let group = Pid::from_child(child);
+    let _ = kill_process_group(group, Signal::KILL);
+    let _ = child.kill();
+    let mut cleanup = None;
+    let mut wait = || -> Result<()> {
+        let now = Instant::now();
+        if now >= deadline {
+            // A single cleanup-only sweep, shared by leader and adoptees.
+            let until = cleanup.get_or_insert(now + super::watch::GRACE);
+            ensure!(now < *until, "incomplete group reap");
+        }
+        thread::sleep(Duration::from_millis(2));
+        Ok(())
+    };
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        wait()?;
+    };
+    let mut alone = true;
+    loop {
+        match retry_on_intr(|| waitpgid(group, WaitOptions::NOHANG)) {
+            Err(Errno::CHILD) if test_kill_process_group(group) == Err(Errno::SRCH) => break,
+            Err(Errno::CHILD) | Ok(None) => wait()?,
+            Err(error) => return Err(error.into()),
+            Ok(Some(_)) => alone = false,
+        }
+    }
+    Ok(Reaped {
+        status,
+        alone,
+        timely: Instant::now() < deadline,
+    })
+}
+
 /// Whether Linux lists only zombies in this group. They can't do anything any
 /// more, but a container's first process may never wait for them.
 fn only_zombies(group: Pid) -> bool {
@@ -232,6 +280,52 @@ pub fn running(process: Pid) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "portable", target_os = "linux"))]
+    #[test]
+    fn a_reaped_helper_still_prevents_clean_portable_settlement() -> Result<()> {
+        let mut leader = Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()?;
+        let group = Pid::from_child(&leader);
+        let mut helper = Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(leader.id().try_into()?)
+            .spawn()?;
+        let group_exit = reap_group(&mut leader, Instant::now() + Duration::from_secs(5))?;
+        assert!(!group_exit.alone && group_exit.timely);
+        assert_eq!(test_kill_process_group(group), Err(Errno::SRCH));
+        // waitpgid consumed this child's actual exit, not just its leader's.
+        assert_eq!(
+            helper.wait().unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        Ok(())
+    }
+
+    #[cfg(all(feature = "portable", target_os = "linux"))]
+    #[test]
+    fn expired_supervision_still_reaps_a_live_leader_and_its_helper() -> Result<()> {
+        let mut leader = Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()?;
+        let group = Pid::from_child(&leader);
+        let mut helper = Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(leader.id().try_into()?)
+            .spawn()?;
+        let exit = reap_group(&mut leader, Instant::now())?;
+        assert!(!exit.timely && !exit.alone && !exit.status.success());
+        assert_eq!(test_kill_process_group(group), Err(Errno::SRCH));
+        assert_eq!(test_kill_process(group), Err(Errno::SRCH));
+        assert_eq!(
+            helper.wait().unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        Ok(())
+    }
 
     #[test]
     fn a_group_has_ended_only_once_all_of_it_has() -> Result<()> {

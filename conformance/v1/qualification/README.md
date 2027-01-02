@@ -1,5 +1,9 @@
 # Compare qualification receipts
 
+For the complete Linux proof, follow the [paired workflow](WORKFLOW.md),
+[build measurements](BUILDS.md) and [driver report checks](RECEIPTS.md).
+The commands below exercise the individual comparator.
+
 From the checkout root, with Python 3.10+ on Linux or macOS:
 
 ```sh

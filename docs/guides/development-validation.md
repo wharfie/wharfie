@@ -9,8 +9,11 @@ in `.nvmrc`/`package.json#devEngines` and npm pin in
    the Python soak-controller tests and the preview dry run
    (`npm run verify:release:preview`) independently. Each Linux runner starts
    with its own `npm ci`. The `coverage` job checks both shards on another
-   clean runner. `build` runs with `always()` and requires all these jobs to
-   succeed. A failure, skip or cancellation blocks the aggregate.
+   clean runner. `build` runs with `always()` and requires all these jobs,
+   `node-free` on every target, `rust-runtime`, and the
+   [paired M1 producer and verifier](../../conformance/v1/qualification/WORKFLOW.md)
+   to succeed. A failure, skip or cancellation blocks the aggregate. Re-run
+   **all** jobs afterwards: evidence from an earlier attempt is rejected.
 2. RWX independently clones the proposed commit, retains the Git index for
    layout lint, runs `npm ci`, and runs lint, the ordinary test suite, and
    all four TypeScript programs.

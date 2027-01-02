@@ -128,16 +128,17 @@ def check_controls(expected, rows):
     for control in expected:
         for v in control["variants"]:
             wanted[encode([control["case"], control["trial"], v["change"],
-                           v["combined"], v["trial"], True])] += 1
+                           v["combined"], v["trial"], True, True])] += 1
     for name, assertion in (("wrong-cut", "cut-key"), ("short-capture", "short-frame")):
-        wanted[encode([name, assertion, name, False, "before", False])] += 1
+        wanted[encode([name, assertion, name, False, "before", False, True])] += 1
     resets = {"dispatch-before", "dispatch-after"}
     caught = Counter()
     for row in rows:
         require(isinstance(row, dict), "control-row")
         if row.get("result") == "caught":
             caught[encode([row.get(k) for k in
-                          ("control", "assertion", "change", "combined", "timing", "matrix")])] += 1
+                          ("control", "assertion", "change", "combined", "timing", "matrix",
+                           "isolated")])] += 1
             continue
         if row.get("result") == "exercise":
             leg = row.get("timing")

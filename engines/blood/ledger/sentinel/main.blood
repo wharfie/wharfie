@@ -1,0 +1,4 @@
+namespace sentinel
+
+// Real, separately locked payload. No role may be launched by this proof.
+pub fn main() -> u8 { 97 }

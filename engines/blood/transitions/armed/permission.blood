@@ -1,0 +1,15 @@
+namespace controls
+
+// Pause after collection so the fixture can compare the original inode and
+// receipt to the durable start before settlement or cleanup removes them.
+priv fn launch_and_collect(store: ledger.Store, app: stage.Stage, start: ledger.Ticket, mut h: guard.Handle, mode: str) -> guard.Report needs { guard.Os, ledger.Os, ledger.Sql, stage.Files, std.sys.Stdio } fails { ledger.Error, std.sys.IoError } {
+    if mode != "released" && mode != "mid-header" && mode != "withhold-exit" {
+        if !ledger.launch(store, app, start, mut h)? { fail bad() }
+        return guard.collect(mut h)
+    }
+    if !ledger.launch_armed(store, app, start, mut h, mode)? || !guard.await_cut(h) { fail bad() }
+    let report = guard.collect(mut h)
+    if report.verified is .Some(_) { fail bad() }
+    if mode != "withhold-exit" { pause(mode, mode)? }
+    move report
+}

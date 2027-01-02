@@ -1,0 +1,85 @@
+name: Blood portable
+
+on:
+  push:
+    branches: [master, dual/496-blood-portable]
+    paths: &blood-inputs
+      - '.github/workflows/blood-portable.yml'
+      - 'engines/blood/**'
+      - 'experiments/blood-runtime/toolchain/**'
+      - 'conformance/v1/**'
+  pull_request:
+    branches: [master]
+    paths: *blood-inputs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-portable-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      GOTOOLCHAIN: local
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - name: Verify source, platform and toolchain
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test "$(uname -sm)" = "Linux x86_64"
+          getconf GNU_LIBC_VERSION | grep '^glibc '
+          git ls-tree HEAD engines/blood/{codec,stage,roles,guard,ledger,transitions}/lib engines/blood/portable conformance/v1/driver
+          test "$(git rev-parse HEAD:experiments/blood-runtime/toolchain)" = 50d839ea3d639a2d4cc62d30a8ed67c6770b911e
+          test "$(git rev-parse HEAD:conformance/v1/driver/witness.go)" = d40a61c5762f1a5b84d301d36921c40f91b62ce0
+          if [[ ! -x /usr/lib/llvm-18/bin/ld.lld ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends lld-18
+          fi
+      - name: Assemble both Blood operators and the private evidence tools
+        id: builds
+        run: bash engines/blood/portable/build.sh "$RUNNER_TEMP/blood"
+      - name: Check witness and measure target inputs
+        run: |
+          go version
+          go build -trimpath -buildvcs=false -o "$RUNNER_TEMP/handler" conformance/v1/driver/witness.go
+          sha256sum "$RUNNER_TEMP/handler" "$RUNNER_TEMP/blood/"{test,release,reader,verifier,probe,runtime.lock,loader.lock}
+          sha256sum --strict --quiet --check "$RUNNER_TEMP/blood/"{runtime,loader}.lock
+      - name: Check operator decisions, drain races and private verification
+        run: |
+          root="$RUNNER_TEMP/blood"
+          common=(--handler "$RUNNER_TEMP/handler" --reader "$root/reader" --runtime-lock "$root/runtime.lock" --loader-lock "$root/loader.lock")
+          instrumented=("${common[@]}" --program "$root/test" --verifier "$root/verifier")
+          python3 -I -B -u engines/blood/portable/tests/operator.py "${instrumented[@]}" --probe "$root/probe"
+          python3 -I -B engines/blood/portable/tests/operator.py "${common[@]}" --program "$root/release" --release
+          python3 -I -B engines/blood/portable/verifier/checks.py "${instrumented[@]}"
+      - name: Drive both Blood operators with the independent judge
+        if: ${{ !cancelled() && steps.builds.outcome == 'success' && (github.event_name != 'push' || github.ref == 'refs/heads/master') }}
+        shell: bash # pipefail: keep the judge's exit through tee
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          git diff --exit-code HEAD -- conformance/v1 engines/blood
+          root="$RUNNER_TEMP/blood"
+          sha256sum --strict --quiet --check "$root"/{runtime,loader}.lock
+          # #500 supplies six joint root trials. Without them the judge must
+          # refuse each build. Accept only that exact refusal here.
+          common=(--engine blood --schema blood.m1.3 --handler "$RUNNER_TEMP/handler" --reader "$root/reader" --runtime-lock "$root/runtime.lock" --loader-lock "$root/loader.lock")
+          failed=0
+          judge() {
+            local mode="$1" report="$RUNNER_TEMP/blood-$1.jsonl" status=0
+            shift
+            python3 -B conformance/v1/driver/run.py engine "${common[@]}" "$@" | tee "$report" || status=$?
+            python3 -B conformance/v1/driver/preflight.py "$report" "$status" "$mode"
+          }
+          judge instrumented --program "$root/test" --verifier "$root/verifier" --probe "$root/probe" || failed=1
+          judge release --program "$root/release" --release || failed=1
+          test "$failed" = 0

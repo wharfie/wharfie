@@ -1,0 +1,75 @@
+name: Blood roles
+
+on:
+  push:
+    branches: [master, dual/496-blood-roles]
+    paths: &inputs
+      - '.github/workflows/blood-roles.yml'
+      - 'engines/blood/roles/**'
+      - 'engines/blood/stage/lib/**'
+      - 'engines/blood/codec/lib/**'
+      - 'experiments/blood-runtime/toolchain/**'
+      - 'conformance/v1/*'
+      - 'conformance/v1/vectors/**'
+      - 'conformance/v1/driver/**'
+  pull_request:
+    paths: *inputs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-roles-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  roles:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      GOTOOLCHAIN: local
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - name: Check exact candidate, Blood tools, library trees and witness
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test "$(uname -sm)" = "Linux x86_64"
+          getconf GNU_LIBC_VERSION | grep '^glibc '
+          git ls-tree HEAD engines/blood/{roles/lib,codec/lib,stage/lib} experiments/blood-runtime/toolchain conformance/v1/driver
+          test "$(git rev-parse HEAD:experiments/blood-runtime/toolchain)" = 50d839ea3d639a2d4cc62d30a8ed67c6770b911e
+          test "$(git rev-parse HEAD:engines/blood/codec/lib)" = cec2615884e20bc58e9066a48e589bec00a8219d
+          test "$(git rev-parse HEAD:engines/blood/stage/lib)" = 66e0001f0b44625417298ddd9cf173f7d33bbcb5
+          test "$(git rev-parse HEAD:conformance/v1/driver)" = 25af65858347249b2c5bb39ad964dec874419dfb
+          test "$(git rev-parse HEAD:conformance/v1/driver/witness.go)" = d40a61c5762f1a5b84d301d36921c40f91b62ce0
+          if [[ ! -x /usr/lib/llvm-18/bin/ld.lld ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends lld-18
+          fi
+      - name: Compile the isolated Blood consumer and its actual dependencies
+        run: |
+          tools="$PWD/experiments/blood-runtime/toolchain"
+          root="$RUNNER_TEMP/blood"
+          bash "$tools/install.sh" "$root"
+          mkdir -p "$root/roles"/{codec,stage}
+          for dep in codec stage; do
+            git archive HEAD:engines/blood/$dep/lib | tar -x -C "$root/roles/$dep"
+          done
+          git archive HEAD:engines/blood/roles workspace.blood lib probe | tar -x -C "$root/roles"
+          cd "$root/roles/probe"
+          bash "$tools/build.sh" "$root" probe.main "$root/probe"
+          sha256sum "$root/probe"
+      - name: Build the independent native witness
+        run: |
+          go version
+          go build -trimpath -buildvcs=false -o "$RUNNER_TEMP/handler" conformance/v1/driver/witness.go
+          sha256sum "$RUNNER_TEMP/handler"
+      - name: Observe sealed exec, physical wire, monotonic limits, cleanup and reap
+        run: |
+          clang-18 -Wall -Wextra -Werror engines/blood/roles/fixture.c -o "$RUNNER_TEMP/fixture"
+          python3 -IBu engines/blood/roles/checks.py "$RUNNER_TEMP/blood/probe" "$RUNNER_TEMP/handler" "$RUNNER_TEMP/fixture"

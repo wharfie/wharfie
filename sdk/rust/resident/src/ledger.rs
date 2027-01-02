@@ -8,6 +8,8 @@ pub(crate) mod jobs;
 pub(crate) mod layout;
 pub(crate) mod logs;
 pub(crate) mod mcp;
+#[cfg(all(feature = "portable", target_os = "linux"))]
+pub(crate) mod portable;
 mod prune;
 mod queue;
 mod reconcile;
@@ -364,7 +366,7 @@ pub fn normalize_payload(value: &mut Value) -> Result<()> {
 }
 
 // A durable input must survive the JS boundary without changing its identity.
-fn normalize_numbers(value: &mut Value) -> Result<()> {
+pub(crate) fn normalize_numbers(value: &mut Value) -> Result<()> {
     match value {
         Value::Array(items) => {
             for item in items {
@@ -396,7 +398,16 @@ fn normalize_numbers(value: &mut Value) -> Result<()> {
 }
 
 impl Run {
-    fn from_stored(name: &str, mut request: Request, expected_app_id: &str) -> Result<Self> {
+    fn from_stored(name: &str, request: Request, expected_app_id: &str) -> Result<Self> {
+        Self::validated(name, request, expected_app_id, MAX_DELAY_MS)
+    }
+
+    fn validated(
+        name: &str,
+        mut request: Request,
+        expected_app_id: &str,
+        max_delay: u64,
+    ) -> Result<Self> {
         // Includes input from the application's durable CLI mapper.
         normalize_payload(&mut request.input)?;
         ensure!(
@@ -420,8 +431,8 @@ impl Run {
                     ..
                 } => check_depth(value)?,
                 Step::Timer { id, delay_ms, .. } => ensure!(
-                    (1..=MAX_DELAY_MS).contains(delay_ms),
-                    "step {id}: delayMs must be from 1 to {MAX_DELAY_MS}"
+                    (1..=max_delay).contains(delay_ms),
+                    "step {id}: delayMs must be from 1 to {max_delay}"
                 ),
                 _ => {}
             }
@@ -980,6 +991,12 @@ fn append(db: &Connection, run: &mut Run, event: Event, now: u64) -> Result<()> 
 /// step in the same transaction.
 fn create(db: &Connection, name: &str, request: Request, expected: &Identity) -> Result<Run> {
     let run = Run::new(name, request, expected)?;
+    save_request(db, &run)?;
+    Ok(run)
+}
+
+fn save_request(db: &Connection, run: &Run) -> Result<()> {
+    let name = run.name();
     db.execute(
         "INSERT INTO runs VALUES (?1, ?2)",
         params![name, serde_json::to_string(&run.request)?],
@@ -987,8 +1004,7 @@ fn create(db: &Connection, name: &str, request: Request, expected: &Identity) ->
     if let Some(caller) = &run.request.mcp_caller {
         caller.save(db, name)?;
     }
-    retries::save(db, name, &run.request)?;
-    Ok(run)
+    retries::save(db, name, &run.request)
 }
 
 // The cursor, activation of a successor wait, and the indexed queue entry
@@ -1003,6 +1019,10 @@ fn publish(db: &Connection, run: &mut Run, now: u64) -> Result<()> {
         (Phase::Ready, Some(Step::Signal { .. })) => append(db, run, Event::SignalWaiting, now)?,
         _ => {}
     }
+    publish_pending(db, run, now, run.status())
+}
+
+fn publish_pending(db: &Connection, run: &Run, now: u64, status: &str) -> Result<()> {
     db.execute("DELETE FROM pending WHERE name=?1", [&run.name])?;
     run.publish_writer(db)?;
     run.publish_retry(db)?;
@@ -1015,7 +1035,7 @@ fn publish(db: &Connection, run: &mut Run, now: u64) -> Result<()> {
     } else {
         db.execute(
             "INSERT INTO pending(name, seq, phase, due_ms) VALUES (?1, ?2, ?3, ?4)",
-            params![run.name, run.seq, run.status(), run.due_ms()],
+            params![run.name, run.seq, status, run.due_ms()],
         )?;
     }
     Ok(())
@@ -1333,15 +1353,7 @@ impl Ledger {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         // BEGIN IMMEDIATE excludes all other writers from this check until
         // commit, including a takeover concurrent with an activity response.
-        let current: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM authority, pending
-             WHERE (owner=?1 OR mode IN ('RUNNING', 'DRAINING')) AND epoch=?2
-               AND authority.revision=?4
-               AND pending.name=?1 AND pending.seq=?3)",
-            params![run.name, run.epoch, run.seq, &self.1.revision_id],
-            |r| r.get(0),
-        )?;
-        ensure!(current, "stale coordinator; ledger mutation rejected");
+        require_current(&tx, &run, &self.1.revision_id)?;
         // Unlike an event, a request may arrive while an activity runs.
         run.cancellation = cancel::Cancellation::find(&tx, &run.request.run_id)?;
         let event = create_event(&tx, &run)?;
@@ -1354,6 +1366,24 @@ impl Ledger {
         session.run = run;
         Ok(())
     }
+}
+
+fn require_current(tx: &Connection, run: &Run, revision: &str) -> Result<()> {
+    let current = is_current(tx, run, revision)?;
+    ensure!(current, "stale coordinator; ledger mutation rejected");
+    Ok(())
+}
+
+// Keep a failed read apart from a completed, negative comparison.
+fn is_current(tx: &Connection, run: &Run, revision: &str) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM authority, pending
+             WHERE (owner=?1 OR mode IN ('RUNNING', 'DRAINING')) AND epoch=?2
+               AND authority.revision=?4
+               AND pending.name=?1 AND pending.seq=?3)",
+        params![run.name, run.epoch, run.seq, revision],
+        |r| r.get(0),
+    )?)
 }
 
 #[cfg(test)]

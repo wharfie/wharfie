@@ -1,0 +1,64 @@
+namespace ledger
+
+// Replace the admission-only profile at build time. Never migrate a store.
+pub const SCHEMA: str = "blood.m1.3"
+priv const FORMAT: i64 = 3
+priv const PAGE: u64 = 8192
+priv const PAGES: u64 = 29
+priv const GUARD_SPOOL: bool = true
+
+priv fn extend_schema(mut ddl: Vec<str>) {
+    ddl.push("CREATE TABLE attempts(run TEXT NOT NULL, invocation TEXT NOT NULL, attempt TEXT NOT NULL, generation INTEGER NOT NULL, epoch INTEGER NOT NULL, fence TEXT NOT NULL, fence_digest TEXT NOT NULL, status TEXT NOT NULL, start TEXT, start_digest TEXT, settlement TEXT, PRIMARY KEY(run,invocation,generation)) STRICT")
+    ddl.push("CREATE TABLE settlements(run TEXT NOT NULL, attempt TEXT NOT NULL, transcript BLOB NOT NULL, exit TEXT, start_digest TEXT NOT NULL, frames_digest TEXT NOT NULL, terminal_digest TEXT NOT NULL, raw_digest TEXT NOT NULL, PRIMARY KEY(run,attempt)) STRICT")
+    ddl.push("CREATE TABLE timers(run TEXT PRIMARY KEY, continuation TEXT NOT NULL, timer TEXT NOT NULL, scheduled INTEGER NOT NULL, due INTEGER NOT NULL, fired INTEGER) STRICT")
+    ddl.push("CREATE TABLE outputs(run TEXT NOT NULL, step TEXT NOT NULL, ordinal INTEGER NOT NULL, value TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(run,ordinal)) STRICT")
+}
+
+priv fn verify_members(db: Db, count: i64) needs { Sql } fails { Error } {
+    // Every parent has already consumed exactly its own rows, in insertion
+    // order. Now reject physically retained children with no such parent.
+    let tables: Vec<str> = ["runs", "plans", "cursors"]
+    for i in 0..tables.len() {
+        if scalar(db, "SELECT count(*) FROM ${tables[i]}", [])? != count { fail corrupt() }
+    }
+    let children: Vec<str> = ["events", "invocations", "attempts", "settlements", "timers", "outputs", "work"]
+    for i in 0..children.len() {
+        if scalar(db, "SELECT count(*) FROM ${children[i]} WHERE run NOT IN (SELECT run FROM receipts)", [])? != 0 {
+            fail corrupt()
+        }
+    }
+    // In this profile every worker release follows an explicit drain.
+    // Without this check a lost drain ID could still look like a valid IDLE.
+    if scalar(db, "SELECT count(*) FROM acquisitions WHERE origin='WORKER' AND release_id IS NOT NULL AND drain_id IS NULL", [])? != 0 ||
+        scalar(db, "SELECT count(*) FROM work WHERE kind='RECOVERY'", [])? > 1 ||
+        scalar(db, "SELECT count(*)-count(DISTINCT fence) FROM attempts", [])? != 0 { fail corrupt() }
+}
+
+/// Provision scratch only under an authenticated, already bound store.
+/// Existing guard evidence is never authority or an input to the fold.
+pub fn spool(store: Store, app: stage.Stage, token: Owner) -> str needs { Os, Sql, guard.Os } fails { Error } {
+    validate_stage(app)?
+    // Logical readers also open main for recovery. Check the connection
+    // flag before taking a writer: SQLite cannot enforce it on mkdirat.
+    owned(store)?
+    if Sql.autocommit(store.db) != 1 || scalar(store.db, "PRAGMA query_only", [])? != 0 { fail io() }
+    begin_write(store)?
+    defer { rollback(store.db) }
+    if token.state != "ACTIVE" || !same_owner(verify_all(store.db, app)?, token) { fail stale() }
+    let dir = directory(store.path, false)?
+    defer { let _ = Os.close(dir) }
+    let (dev, ino) = identity(dir)?
+    if dev != store.dev || ino != store.ino { fail wrong() }
+    // Single-threaded owner. Restore the caller's mask immediately; the
+    // separate guard also requires its children to be 0700.
+    let mask = guard.Os.umask(63)
+    let created = guard.Os.mkdir(dir, "guard\u{0}", 448) == 0
+    let _ = guard.Os.umask(mask)
+    let child = Os.open(dir, "guard\u{0}", DIRECTORY, 0, NO_LINKS)
+    if child < 0 { fail open_error(child) }
+    defer { let _ = Os.close(child) }
+    let _ = identity(child)?
+    if created && Os.fsync(dir) != 0 { fail io() }
+    same_store(store)?
+    "${store.path}/guard"
+}

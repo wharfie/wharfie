@@ -1144,6 +1144,7 @@ dependencies = [
  "jiff",
  "jiff-tzdb",
  "jsonschema",
+ "libc",
  "percent-encoding",
  "rusqlite",
  "rustix",

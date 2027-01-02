@@ -1,0 +1,108 @@
+namespace portable
+
+priv fn worker_io() -> stage.Error { stage.Error { code: "IO" } }
+
+priv fn sleep_ms(ms: i64) needs { guard.Os } {
+    if ms > 0 { let _ = guard.Os.sleep_us((ms * 1000).to_u32()) }
+}
+
+priv fn wall_ms() -> i64 needs { std.sys.Clock } fails { stage.Error } {
+    let ms = std.sys.Clock.wall().ns / 1000000
+    if ms < 0 || ms > 9007199254740991 { fail worker_io() }
+    ms
+}
+
+// Claim only after preparation. Never hand the attempt to a fresh
+// connection. Closing this store loses any unspent launch permission.
+priv fn execute_slot(mut c: Control, store: ledger.Store, app: stage.Stage, owner: ledger.Owner, work: ledger.Work, settings: guard.Settings) needs { guard.Os, stage.Files, ledger.Os, ledger.Sql, std.sys.Clock } fails { ledger.Error, stage.Error } {
+    let spool = ledger.spool(store, app, owner)?
+    let h = guard.prepare(app, spool, settings)?
+    let closed = false
+    defer { if !closed { let _ = guard.cleanup(mut h) } }
+    let run = work.head.run_id
+    hit(mut c, "prepared", run, owner.epoch, "")?
+    let claim = ledger.claim(store, app, owner, work, h, sample(c)?)?
+    hit(mut c, "claimed", run, owner.epoch, claim.attempt_id)?
+    let ticket = ledger.start_attempt(store, app, claim, sample(c)?)?
+    hit(mut c, "started", run, owner.epoch, ticket.attempt_id)?
+
+    // The release function returns only after dropping its short writer.
+    // Even an ambiguous send must be supervised to completion. A stale
+    // reporter has no right to settle or abandon the replacement's slot.
+    let sent = try {
+        dispatch(mut c, store, app, ticket, mut h)?
+    } catch {
+        ledger.Error { code } => {
+            if code == "STALE_EPOCH" { fail ledger.Error { code: code.clone() } }
+            false
+        }
+        _ => ?
+    }
+    let report = guard.collect(mut h)
+    let view = if sent {
+        before_settle(mut c, store, app, ticket, report)?
+        ledger.settle(store, app, ticket, report, sample(c)?)?
+    } else {
+        ledger.abandon(store, app, ticket, sample(c)?)?
+    }
+    if view.status == "WAITING" { capture_wait(mut c, ticket, mut h)? }
+    closed = true
+    if !guard.cleanup(mut h) { fail worker_io() }
+    if view.status == "WAITING" {
+        hit(mut c, "wait-committed", run, owner.epoch, ticket.attempt_id)?
+    }
+}
+
+priv fn timer_turn(mut c: Control, store: ledger.Store, app: stage.Stage, owner: ledger.Owner, work: ledger.Work) needs { guard.Os, ledger.Os, ledger.Sql, std.sys.Clock } fails { ledger.Error, stage.Error } {
+    let now = sample(c)?
+    if now < work.due {
+        timer_decision(mut c, work, owner.epoch, now, false)?
+        // The retained deadline is the wake target. Bound the interval
+        // between owner checks so a drain can finish during a long wait.
+        let remaining = work.due - sample(c)?
+        if remaining > 0 { sleep_ms(std.num.min(remaining, 50)) }
+        return
+    }
+    hit(mut c, "fire-before-commit", work.head.run_id, owner.epoch, "")?
+    ledger.fire(store, app, owner, work, now)?
+    timer_decision(mut c, work, owner.epoch, now, true)?
+}
+
+priv fn serve(mut c: Control, root: str, app: stage.Stage, replace: Option<i64>) needs { stage.Files, guard.Os, ledger.Os, ledger.Sql, std.sys.Clock, std.sys.Stdio } fails { ledger.Error, stage.Error, std.sys.IoError } {
+    let settings = guard.settings()?
+    let store = ledger.open(root, app, true)?
+    defer { ledger.close(store) }
+    let prior = ledger.observe(store, app)?
+    if replace is .Some(_) { takeover_cut(mut c, store, app, prior, "takeover-observed")? }
+    let owner = ledger.acquire_worker(store, app, prior, replace, sample(c)?)?
+    std.sys.Stdio.write_out("{\"schemaVersion\":1,\"kind\":\"wharfie.portable.worker\",\"epoch\":${owner.epoch}}\n")?
+    if replace is .Some(_) { takeover_cut(mut c, store, app, owner, "takeover-acquired")? }
+    loop {
+        let work = ledger.poll_work(store, app, owner)?
+        if work.kind == "DRAINING" {
+            ledger.finish_drain(store, app, owner)?
+            return
+        }
+        if work.kind == "EMPTY" {
+            sleep_ms(20)
+            continue
+        }
+        try {
+            if work.kind == "TIMER" {
+                timer_turn(mut c, store, app, owner, work)?
+            } else if work.kind == "ACTIVITY" {
+                execute_slot(mut c, store, app, owner, work, settings)?
+            } else { fail ledger.Error { code: "INTEGRITY" } }
+        } catch {
+            ledger.Error { code } => {
+                if code != "STALE_EPOCH" { fail ledger.Error { code: code.clone() } }
+                // Drain may have won just before a claim or fire. Distinguish
+                // that case from replacement with the actual owner token.
+                if ledger.poll_work(store, app, owner)?.kind != "DRAINING" {
+                    fail ledger.Error { code: "STALE_EPOCH" }
+                }
+            }
+            _ => ?
+        }
+    }
+}

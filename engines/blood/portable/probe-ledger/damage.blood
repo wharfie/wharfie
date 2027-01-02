@@ -1,0 +1,99 @@
+namespace ledger
+
+priv fn patch_blob(db: Db, sql: str, data: [u8]) needs { Sql } fails { Error } {
+    let q = query(db, sql, [])?
+    defer { let _ = Sql.finish(q) }
+    if Sql.bind_blob(q, 1, data) != 0 || row(q)? || Sql.changes(db) != 1 { fail io() }
+}
+
+// A pristine M1 copy has exactly one receipt on a single table leaf.
+// Copy its entire cell with rowid 2. Leave BOTH unique indexes, the
+// catalog and every other table untouched. Ordinary integrity_check must
+// reject the unindexed row; the independent table scan must still see it.
+priv fn duplicate_receipt(db: Db) needs { Sql } fails { Error } {
+    let pg = scalar(db, "SELECT rootpage FROM sqlite_schema WHERE type='table' AND name='receipts'", [])?
+    if pg <= 2 || pg > PAGES.to_i64() { fail corrupt() }
+    let page = probe_blob(db, "SELECT data FROM sqlite_dbpage WHERE schema='main' AND pgno=$pg", PAGE)?
+    if page.len() != PAGE || page[0] != 13 || page[1] != 0 || page[2] != 0 ||
+        page[3] != 0 || page[4] != 1 || page[7] != 0 || page[5] != page[8] || page[6] != page[9] {
+        fail corrupt()
+    }
+    let start = page[8].to_u64() * 256 + page[9].to_u64()
+    if start >= PAGE || start < PAGE / 2 + 6 { fail corrupt() }
+    // One- or two-byte payload length, one-byte rowid and no overflow.
+    let cursor = start
+    let size = page[cursor].to_u64()
+    cursor += 1
+    if size >= 128 {
+        if cursor >= PAGE || page[cursor] >= 128 { fail corrupt() }
+        size = (size - 128) * 128 + page[cursor].to_u64()
+        cursor += 1
+    }
+    if cursor >= PAGE || page[cursor] != 1 || size == 0 || cursor + 1 + size != PAGE { fail corrupt() }
+    let copy = start - (PAGE - start)
+    for i in 0..PAGE - start {
+        let byte = page[start + i]
+        page[copy + i] = byte
+    }
+    page[copy + (cursor - start)] = 2
+    page[4] = 2
+    page[5] = (copy / 256).to_u8()
+    page[6] = (copy % 256).to_u8()
+    page[10] = (copy / 256).to_u8()
+    page[11] = (copy % 256).to_u8()
+    patch_blob(db, "UPDATE sqlite_dbpage SET data=?1 WHERE schema='main' AND pgno=$pg", page)?
+}
+
+priv fn alter_wire(db: Db, trial: str) needs { Sql } fails { Error } {
+    let raw = capture_wire(db)?
+    let start = probe_end(raw, 0)?
+    if probe_end(raw, start)? != raw.len() { fail corrupt() }
+    let wire = std.bytes.Bytes.new()
+    wire.push_bytes(raw[0..start])
+    if trial != "missing-protocol" {
+        let body = codec.decode(raw[start + 4..raw.len()]) ?? fail corrupt()
+        let key = if trial == "changed-settlement" { "result" } else { "sequence" }
+        let _ = field(body, key)?
+        if body is .Object(fields) {
+            let changed = fields.clone()
+            for i in 0..changed.len() {
+                if changed[i].key != key { continue }
+                if key == "result" { changed[i].value = .Null }
+                else { changed[i].value = .Number(0.0) }
+            }
+            let bytes = codec.canonical(.Object(move changed)) ?? fail corrupt()
+            wire.push_u32_be(bytes.len().to_u32())
+            wire.push_bytes(bytes)
+        } else { fail corrupt() }
+    }
+    patch_blob(db, "UPDATE settlements SET transcript=?1 WHERE rowid=1", wire)?
+}
+
+pub fn damage(store: Store, app: stage.Stage, trial: str, replacement: str) needs { Os, Sql } fails { Error } {
+    validate_stage(app)?
+    begin_write(store)?
+    let db = store.db
+    defer { rollback(db) }
+    let _ = verify_all(db, app)?
+    if scalar(db, "SELECT count(*) FROM runs", [])? != 1 { fail corrupt() }
+    let head = scalar(db, "SELECT head FROM runs", [])?
+    if head != 8 && !(head == 3 && (trial == "missing-start" || trial == "changed-start")) { fail corrupt() }
+    prepare_journal(store)?
+    match trial {
+        "swapped-domain" => change(db, "UPDATE timers SET timer=?1", [t(replacement)])?
+        "sibling-step" => change(db, "UPDATE cursors SET continuation=?1", [t(replacement)])?
+        "stale-generation" => change(db, "UPDATE attempts SET attempt=?1 WHERE rowid=1", [t(replacement)])?
+        "duplicate-receipt" => duplicate_receipt(db)?
+        "orphan-attempt" => change(db, "INSERT INTO attempts SELECT run,'orphan',attempt,generation,epoch,fence,fence_digest,status,start,start_digest,settlement FROM attempts WHERE rowid=1", [])?
+        "extra-work" => change(db, "INSERT INTO work SELECT r.run,r.app,r.revision,1,i.continuation,'ACTIVITY',i.invocation,NULL FROM runs r JOIN invocations i USING(run) WHERE i.ordinal=0", [])?
+        "missing-start" => change(db, "UPDATE attempts SET start=NULL WHERE rowid=1", [])?
+        "changed-start" => change(db, "UPDATE attempts SET start=json_set(start,'$.input',NULL) WHERE rowid=1", [])?
+        "missing-output" => change(db, "DELETE FROM outputs WHERE ordinal=0", [])?
+        "changed-output" => change(db, "UPDATE outputs SET value='null' WHERE ordinal=0", [])?
+        "missing-exit" => change(db, "UPDATE settlements SET exit=NULL WHERE rowid=1", [])?
+        "changed-exit" => change(db, "UPDATE settlements SET exit=json_set(exit,'$.leaderExitCode',1) WHERE rowid=1", [])?
+        "missing-protocol" | "changed-protocol" | "changed-settlement" => alter_wire(db, trial)?
+        _ => { fail corrupt() }
+    }
+    if needs_readback(db)? { fail io() }
+}

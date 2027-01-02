@@ -1,0 +1,231 @@
+namespace guard
+
+@derive(Copy)
+@repr(transparent) priv struct Stream { priv raw: u64 }
+
+pub extern service Os {
+    fn open(dir: i32, path: [u8], flags: i32, mode: u32) -> i32 = "wf_guard_open"
+    fn mkdir(dir: i32, path: [u8], mode: u32) -> i32 = "wf_guard_mkdir"
+    fn rename(dir: i32, src: [u8], dst: [u8], flags: u32) -> i32 = "wf_guard_rename"
+    fn unlink(dir: i32, path: [u8], flags: i32) -> i32 = "wf_guard_unlink"
+    fn stream(fd: i32) -> Option<Stream> = "fdopendir"
+    fn next(d: Stream, mut error: i32) -> Option<std.ffi.CStr> = "wf_guard_next"
+    fn end(d: Stream) -> i32 = "closedir"
+    fn random(mut dst: [u8]) -> i64 = "wf_guard_random"
+    fn chmod(fd: i32, mode: u32) -> i32 = "fchmod"
+    fn memfd(name: std.ffi.CStr, flags: u32) -> i32 = "memfd_create"
+    fn fcntl(fd: i32, op: i32, arg: i32) -> i32 = "wf_guard_fcntl"
+    fn seek(fd: i32, offset: i64, whence: i32) -> i64 = "lseek"
+    fn pipe(mut reader: i32, mut writer: i32, flags: i32) -> i32 = "wf_guard_pipe"
+    fn dup2(fd: i32, to: i32) -> i32 = "dup2"
+    fn read(fd: i32, mut dst: [u8]) -> i64 = "wf_guard_read"
+    fn write(fd: i32, src: [u8]) -> i64 = "wf_guard_write"
+    fn link(path: std.ffi.CStr, mut dst: [u8]) -> i64 = "wf_guard_link"
+    fn attach(fd: i32, key: std.ffi.CStr, data: [u8], flags: i32) -> i32 = "wf_guard_attach"
+    fn attr(fd: i32, key: std.ffi.CStr, mut dst: [u8]) -> i64 = "wf_guard_attr"
+    fn detach(fd: i32, key: std.ffi.CStr) -> i32 = "fremovexattr"
+    fn fsync(fd: i32) -> i32 = "fsync"
+    fn close(fd: i32) -> i32 = "close"
+    fn close_range(first: u32, last: u32, flags: i32) -> i32 = "close_range"
+    fn now() -> i64 = "wf_guard_now"
+    fn sleep_us(us: u32) -> i32 = "usleep"
+    fn disposition(sig: i32, ignore: i32) -> i32 = "wf_guard_disposition"
+    fn unblock() -> i32 = "wf_guard_unblock"
+    fn subreaper(on: i32) -> i32 = "wf_guard_subreaper"
+    fn signal(pid: i32, sig: i32) -> i32 = "wf_guard_signal"
+    fn wait(pid: i32, mut status: i32, options: i32) -> i32 = "wf_guard_wait"
+    fn peek(pid: i32, options: i32) -> i32 = "wf_guard_waitid"
+    fn fchdir(fd: i32) -> i32 = "fchdir"
+    fn umask(mode: u32) -> u32 = "umask"
+    fn fork() -> i32 = "fork"
+    fn setsid() -> i32 = "setsid"
+    fn getpid() -> i32 = "getpid"
+    fn setpgid(pid: i32, group: i32) -> i32 = "setpgid"
+    fn getpgid(pid: i32) -> i32 = "getpgid"
+    fn argv0() -> Option<std.ffi.CStr> = "wf_guard_argv0"
+    fn exec(path: std.ffi.CStr, role: std.ffi.CStr) -> i32 = "wf_guard_exec"
+    fn image(fd: i32, name: [u8], mode: [u8], setting: [u8], flags: i32) -> i32 = "wf_guard_image"
+    fn exit(status: i32) = "_exit"
+}
+
+priv const MS: i64 = 1000000
+priv const PREPARATION: i64 = 60000 * MS
+priv const EXERCISE: i64 = 60000 * MS
+priv const SIGNAL_WINDOW: i64 = 500 * MS
+priv const STALL: i64 = 5000 * MS
+priv const CLEANUP: i64 = 5000 * MS
+priv const DIRECTORY: i32 = 0xb0000 // RDONLY | DIRECTORY | NOFOLLOW | CLOEXEC
+priv const REFERENCE: i32 = 0x2a0000 // PATH | NOFOLLOW | CLOEXEC
+priv const NOREPLACE: u32 = 1
+priv const PEEK: i32 = 16777221 // WNOWAIT | WNOHANG | WEXITED
+priv const ADD_SEALS: i32 = 1033
+priv const GET_SEALS: i32 = 1034
+priv const SEALED: i32 = 15 // SEAL | SHRINK | GROW | WRITE
+
+priv fn io() -> stage.Error { stage.Error { code: "IO" } }
+priv fn pause() needs { Os } { let _ = Os.sleep_us(1000) }
+priv fn before(end: i64) -> bool needs { Os } {
+    let now = Os.now()
+    now >= 0 && now < end
+}
+
+priv fn close(fd: i32) needs { Os } {
+    if fd >= 0 { let _ = Os.close(fd) }
+}
+
+priv fn equals(a: [u8], b: [u8]) -> bool {
+    a.len() == b.len() && std.bytes.common_prefix_len(a, b) == a.len()
+}
+
+priv fn write_file(fd: i32, data: [u8], end: i64) -> bool needs { Os } {
+    let pos: u64 = 0
+    while pos < data.len() && before(end) {
+        let n = Os.write(fd, data[pos..])
+        if n == -4 { continue }
+        if n <= 0 { return false }
+        pos += n.to_u64()
+    }
+    pos == data.len() && before(end)
+}
+
+priv fn read_file(fd: i32, limit: u64) -> Vec<u8> needs { Os } fails { stage.Error } {
+    let n = Os.seek(fd, 0, 2)
+    if n < 0 || n.to_u64() > limit || Os.seek(fd, 0, 0) != 0 { fail io() }
+    let size = n.to_u64()
+    let out = std.bytes.Bytes.zeroed(size)
+    let pos: u64 = 0
+    while pos < size {
+        let buf = out.slice_mut(pos, size)
+        let got = Os.read(fd, mut buf)
+        if got <= 0 { fail io() }
+        pos += got.to_u64()
+    }
+    let tail: Vec<u8> = [0]
+    if Os.read(fd, mut tail) != 0 { fail io() }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct Inode { dev: u64, ino: u64, mode: u32, links: u64 }
+
+priv fn inode(fd: i32) -> Inode needs { stage.Files } fails { stage.Error } {
+    let dev: u64 = 0
+    let ino: u64 = 0
+    let uid: u32 = 0
+    let actual: u32 = 0
+    let size: u64 = 0
+    let links: u64 = 0
+    let sec: i64 = 0
+    let ns: i64 = 0
+    if fd < 0 || stage.Files.stat(fd, mut dev, mut ino, mut size, mut actual, mut uid,
+        mut links, mut sec, mut ns) != 0 || uid != stage.Files.uid() { fail io() }
+    Inode { dev, ino, mode: actual, links }
+}
+
+priv fn private_inode(fd: i32, mode: u32) -> Inode needs { stage.Files } fails { stage.Error } {
+    let info = inode(fd)?
+    if info.mode != mode || info.links == 0 || (mode == 0x8180 && info.links != 1) { fail io() }
+    info
+}
+
+priv fn unlinked(fd: i32) -> bool needs { stage.Files } {
+    let info = inode(fd) ?? return false
+    info.links == 0
+}
+
+priv fn private_dir(fd: i32) -> bool needs { stage.Files } {
+    !(try private_inode(fd, 0x41c0)).is_err()
+}
+
+priv fn same_inode(fd: i32, other: i32, mode: u32) -> bool needs { stage.Files } {
+    let a = private_inode(fd, mode) ?? return false
+    let b = private_inode(other, mode) ?? return false
+    a.dev == b.dev && a.ino == b.ino
+}
+
+priv fn private_name() -> str needs { Os } fails { stage.Error } {
+    let random: Vec<u8> = Vec.filled(16, 0)
+    if Os.random(mut random) != 16 { fail io() }
+    std.enc.hex_str(random)
+}
+
+priv fn absent(parent: i32, name: str) -> bool needs { Os } {
+    let current = Os.open(parent, "$name\u{0}", REFERENCE, 0)
+    close(current)
+    current == -2
+}
+
+priv fn directory_matches(parent: i32, name: str, dir: i32) -> bool needs { Os, stage.Files } {
+    let current = Os.open(parent, "$name\u{0}", REFERENCE, 0)
+    defer { close(current) }
+    same_inode(dir, current, 0x41c0)
+}
+
+// A held descriptor alone does not establish a linked, private source.
+priv fn linked(parent: i32, name: str, dir: i32, frames: i32) -> bool needs { Os, stage.Files } {
+    if !directory_matches(parent, name, dir) { return false }
+    let file = stage.Files.lookup(dir, c"frames")
+    defer { close(file) }
+    same_inode(frames, file, 0x8180)
+}
+
+priv fn scratch_matches(dir: i32, scratch: i32) -> bool needs { Os, stage.Files } {
+    directory_matches(dir, "scratch", scratch)
+}
+
+priv fn fresh(dir: i32, scratch: i32, end: i64) -> bool needs { Os, stage.Files } {
+    // A zero removal budget makes the first non-dot entry a refusal.
+    let budget: u64 = 0
+    scratch_matches(dir, scratch) && empty(scratch, 1, mut budget, end) && before(end)
+}
+
+priv fn scratch_gone(dir: i32, scratch: i32) -> bool needs { Os, stage.Files } {
+    unlinked(scratch) && absent(dir, "scratch")
+}
+
+// Never rmdir the published name. Atomically take whatever occupies it
+// into our private namespace, then prove identity before touching contents.
+// Neither detachment nor best-effort restoration can clobber a new entry.
+priv fn remove_scratch(dir: i32, scratch: i32, budget: u64, end: i64) -> bool needs { Os, stage.Files } {
+    let name = private_name() ?? return false
+    let hidden = "$name\u{0}"
+    if !scratch_matches(dir, scratch) || !before(end) ||
+        Os.rename(dir, "scratch\u{0}", hidden, NOREPLACE) != 0 { return false }
+    let left = budget
+    if !directory_matches(dir, name, scratch) || !absent(dir, "scratch") ||
+        !empty(scratch, 32, mut left, end) || !directory_matches(dir, name, scratch) ||
+        !absent(dir, "scratch") || !before(end) || Os.unlink(dir, hidden, 512) != 0 {
+        let _ = Os.rename(dir, hidden, "scratch\u{0}", NOREPLACE)
+        return false
+    }
+    absent(dir, name) && scratch_gone(dir, scratch)
+}
+
+// Only allow removals after observed group exit. Never follow an
+// application-created link. Bound even a deep tree.
+priv fn empty(dir: i32, depth: u64, mut left: u64, end: i64) -> bool needs { Os } {
+    if depth == 0 || !before(end) { return false }
+    let fd = Os.open(dir, ".\u{0}", DIRECTORY, 0)
+    if fd < 0 { return false }
+    let stream = Os.stream(fd)
+    if stream is .None { close(fd) }
+    let d = stream ?? return false
+    defer { let _ = Os.end(d) }
+    let rc: i32 = 0
+    loop {
+        let item = Os.next(d, mut rc) ?? break
+        let name = item.to_str() ?? return false
+        if name == "." || name == ".." { continue }
+        if left == 0 || !before(end) { return false }
+        left -= 1
+        let path = "$name\u{0}"
+        let removed = Os.unlink(dir, path, 0)
+        if removed == 0 { continue }
+        if removed != -21 { return false } // EISDIR
+        let child = Os.open(dir, path, DIRECTORY, 0)
+        if child < 0 { return false }
+        let ok = empty(child, depth - 1, mut left, end)
+        close(child)
+        if !ok || Os.unlink(dir, path, 512) != 0 { return false }
+    }
+    rc == 0
+}

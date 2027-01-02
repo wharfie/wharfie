@@ -1,0 +1,86 @@
+namespace portable
+
+priv fn takeover_cut(mut c: Control, store: ledger.Store, app: stage.Stage, owner: ledger.Owner, boundary: str) needs { guard.Os, std.sys.Clock, ledger.Os, ledger.Sql } fails { ledger.Error, stage.Error } {
+    if !armed(c, boundary)? { return }
+    if c.passes != 0 { fail worker_io() }
+    let actual = ledger.inspect(store, app, "check")?
+    hit(mut c, boundary, actual.head.run_id, owner.epoch, "")?
+}
+
+priv fn timer_decision(mut c: Control, work: ledger.Work, epoch: i64, now: i64, fired: bool) needs { guard.Os } fails { stage.Error } {
+    if c.next == c.cuts.len() { return }
+    let trial = label(c.cuts[c.next], "case")?
+    let extra = ""
+    if trial == "timer-replay-01" || trial == "timer-replay-60" {
+        if c.passes == 0 { c.timer = work.target_id.clone() }
+        if work.target_id != c.timer || work.head.sequence != 4 || work.due < 0 ||
+            fired != (now >= work.due) { fail worker_io() }
+        if c.passes > 0 { c.decisions.push(",") }
+        if fired {
+            c.decisions.push("[$now,${work.due},null,${work.head.sequence + 1}]")
+        } else {
+            c.decisions.push("[$now,${work.due},${work.due},null]")
+        }
+        if c.decisions.len() > 65536 { fail worker_io() }
+        c.passes += 1
+        extra = ",\"pass\":${c.passes},\"timerId\":\"${c.timer}\",\"head\":${work.head.sequence},\"decisions\":[${c.decisions}]"
+    }
+    let boundary = if fired { "fire-committed" } else { "poll-empty" }
+    if armed(c, boundary)? {
+        exchange(mut c, boundary, work.head.run_id, epoch, "", now, extra, "", limit()?)?
+    }
+}
+
+priv fn dispatch(mut c: Control, store: ledger.Store, app: stage.Stage, ticket: ledger.Ticket, mut h: guard.Handle) -> bool needs { ledger.Os, ledger.Sql, guard.Os, stage.Files, std.sys.Clock } fails { ledger.Error, stage.Error } {
+    if !armed(c, "released")? && !armed(c, "mid-header")? && !armed(c, "withhold-exit")? {
+        return ledger.launch(store, app, ticket, mut h)?
+    }
+    let boundary = label(c.cuts[c.next], "boundary")?
+    if !ledger.launch_armed(store, app, ticket, mut h, boundary)? { return false }
+    if !guard.await_cut(h) { fail worker_io() }
+    hit(mut c, boundary, ticket.head.run_id, ticket.owner.epoch, ticket.attempt_id)?
+    true
+}
+
+priv fn capture_wait(mut c: Control, ticket: ledger.Ticket, mut h: guard.Handle) needs { guard.Os, stage.Files, std.sys.Clock } fails { stage.Error } {
+    if !armed(c, "capture-before-cleanup")? { return }
+    let end = limit()?
+    let raw = guard.capture(mut h)?
+    let extra = ",\"sha256\":\"${codec.sha256_hex(raw)}\""
+    let now = sample(c)?
+    exchange(mut c, "capture-before-cleanup", ticket.head.run_id, ticket.owner.epoch, ticket.attempt_id, now, extra, raw, end)?
+}
+
+priv fn different(text: str) -> str fails { stage.Error } {
+    if text.len() != 64 { fail worker_io() }
+    let first = if text.byte(0) == '0' { "1" } else { "0" }
+    "$first${text[1..64]}"
+}
+
+// Present exactly one altered comparison field and require an actual
+// refused write. The authentic ticket stays with the worker.
+priv fn before_settle(mut c: Control, store: ledger.Store, app: stage.Stage, ticket: ledger.Ticket, report: guard.Report) needs { guard.Os, std.sys.Clock, ledger.Os, ledger.Sql } fails { ledger.Error, stage.Error } {
+    if !armed(c, "reporter-ready")? { return }
+    if report.verified is .None { fail worker_io() }
+    hit(mut c, "reporter-ready", ticket.head.run_id, ticket.owner.epoch, ticket.attempt_id)?
+    let copy = ticket.clone()
+    match c.inject {
+        "stale-attempt" => { copy.attempt_id = "wla_${ticket.head.invocation_id[4..47]}" }
+        "stale-generation" => { copy.generation += 1 }
+        "stale-fence" => { copy.fence = different(ticket.fence)? }
+        "stale-head" => { copy.head.sequence -= 1 }
+        "stale-epoch" => { copy.owner.epoch -= 1 }
+        "stale-session" => { copy.owner.session = different(ticket.owner.session)? }
+        _ => fail worker_io()
+    }
+    let now = sample(c)?
+    try {
+        let _ = ledger.settle(store, app, copy, report, now)?
+        fail worker_io()
+    } catch {
+        ledger.Error { code } => { if code != "STALE_EPOCH" { fail ledger.Error { code: code.clone() } } }
+        _ => ?
+    }
+    c.inject = ""
+    hit(mut c, "stale-rejected", ticket.head.run_id, ticket.owner.epoch, ticket.attempt_id)?
+}

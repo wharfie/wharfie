@@ -1,0 +1,8 @@
+Package {
+    name: "probe"
+    entry: "probe.main"
+    deps: [
+        Dep { name: "codec" }, Dep { name: "stage", allow_ffi: true },
+        Dep { name: "guard", allow_ffi: true }
+    ]
+}

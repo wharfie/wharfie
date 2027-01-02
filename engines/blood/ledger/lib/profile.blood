@@ -1,0 +1,91 @@
+namespace ledger
+
+// The admission-only package has no dependency on a guard or scheduler.
+pub const SCHEMA: str = "blood.m1.2"
+priv const FORMAT: i64 = 2
+priv const PAGE: u64 = 4096
+priv const PAGES: u64 = 21
+priv const GUARD_SPOOL: bool = false
+
+priv fn extend_schema(mut _ddl: Vec<str>) {}
+
+priv fn verify_projection(db: Db, _app: stage.Stage, item: Intent) needs { Sql } fails { Error } {
+    verify_ready(db, item)?
+}
+
+priv fn verify_members(db: Db, count: i64) needs { Sql } fails { Error } {
+    // Per-receipt exact matches plus independent physical cardinality
+    // rule out orphans, duplicates and a missing row masked by an extra row.
+    let tables: Vec<str> = ["events", "runs", "plans", "cursors", "invocations", "work"]
+    for i in 0..tables.len() {
+        if scalar(db, "SELECT count(*) FROM ${tables[i]}", [])? != count { fail corrupt() }
+    }
+}
+
+// Only this profile exposes the dispatch-disabled worker operations.
+// The execution package always recovers the latest in-flight slot on
+// acquisition and requires a drain before release.
+
+/// A candidate for later preparation, never permission to run. A claim
+/// must compare the original token and head again under the writer lock.
+pub struct Ready {
+    pub head: Head
+    pub plan_id: str
+    pub step_id: str
+    pub activity_id: str
+    pub selected_json: str
+}
+
+pub fn ready(store: Store, app: stage.Stage, token: Owner) -> Ready needs { Os, Sql } fails { Error } {
+    begin_read(store, app)?
+    let db = store.db
+    defer { rollback(db) }
+    let owner = verify_all(db, app)?
+    if owner.state != "ACTIVE" || !same_owner(owner, token) { fail stale() }
+    let s = query(db, "SELECT w.run,w.head,w.continuation,w.target,c.plan,c.step,i.activity,i.input FROM work AS w INDEXED BY eligible JOIN cursors c ON c.run=w.run AND c.head=w.head AND c.continuation=w.continuation JOIN invocations i ON i.run=w.run AND i.invocation=w.target WHERE w.app=?1 AND w.revision=?2 AND w.kind='ACTIVITY' AND w.due IS NULL ORDER BY w.run LIMIT 1",
+        [t(app.app_id), t(app.revision_id)])?
+    defer { let _ = Sql.finish(s) }
+    if !row(s)? { fail missing() }
+    let head = Head { run_id: text(s, 0)?, sequence: integer(s, 1)?, continuation_id: text(s, 2)?, invocation_id: text(s, 3)? }
+    Ready { head: move head, plan_id: text(s, 4)?, step_id: text(s, 5)?, activity_id: text(s, 6)?, selected_json: text(s, 7)? }
+}
+
+/// Dispatch-disabled acquisition from an exact observed predecessor.
+/// Only an explicit matching epoch permits replacement. verify_all accepts
+/// solely the READY prefix: no attempt or interrupted work can be taken over.
+pub fn acquire(store: Store, app: stage.Stage, prior: Owner, replace_epoch: Option<i64>) -> Owner needs { Sql, Os } fails { Error } {
+    validate_stage(app)?
+    let db = store.db
+    begin_write(store)?
+    defer { rollback(db) }
+    let held = predecessor(db, app, prior, replace_epoch)?
+    let token = install(store, prior, "WORKER", held)?
+    commit_acquisition(store, app, token)?
+}
+
+/// Preserve the active session while closing admission. No in-flight work
+/// exists in this prefix; the supervisor will own the eventual release.
+pub fn draining(store: Store, app: stage.Stage, token: Owner, head: Head) needs { Os, Sql } fails { Error } {
+    validate_stage(app)?
+    let db = store.db
+    begin_write(store)?
+    defer { rollback(db) }
+    let _ = verify_all(db, app)?
+    if token.state != "ACTIVE" { fail stale() }
+    ready_fence(db, app, token, head)?
+    enter_drain(store, app, token)?
+}
+
+/// Conditional release while work is still READY. Shares the real offline
+/// release fence; no takeover, attempt transition or dispatch is implied.
+pub fn release(store: Store, app: stage.Stage, token: Owner, head: Head) needs { Os, Sql } fails { Error } {
+    validate_stage(app)?
+    let db = store.db
+    begin_write(store)?
+    defer { rollback(db) }
+    let _ = verify_all(db, app)?
+    let id = relinquish(store, app, token, head)?
+    let released = Owner { state: "IDLE", epoch: token.epoch, session: "" }
+    if !same_owner(verify_all(db, app)?, released) { fail corrupt() }
+    commit_change(store, app, token, .Release(move id))?
+}

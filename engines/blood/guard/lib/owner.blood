@@ -1,0 +1,250 @@
+namespace guard
+
+pub struct Settings { priv witness: str }
+
+/// Call before acquisition. Neither settings nor paths enter a protocol frame.
+pub fn settings() -> Settings needs { stage.Files } fails { stage.Error } {
+    let bad = stage.Error { code: "SETTINGS" }
+    let value = stage.Files.env(c"WHARFIE_SETTING_WITNESS") ?? fail bad
+    let path = value.to_str() ?? fail bad
+    if path.len() < 2 || path.byte(0) != '/' { fail bad }
+    let fd = stage.Files.directory(path)
+    if fd < 0 { fail bad }
+    let ok = private_dir(fd)
+    if stage.Files.close(fd) != 0 || !ok { fail bad }
+    Settings { witness: move path }
+}
+
+// One slot, one owning process. Keep all descriptors private to this ticket.
+// The guard gets separate, fixed descriptor numbers across a clean exec.
+pub struct Handle {
+    priv app: stage.Stage
+    priv name: str
+    priv until: i64
+    priv owner: i32
+    priv spool: i32 = -1
+    priv dir: i32 = -1
+    priv frames: i32 = -1
+    priv scratch: i32 = -1
+    priv launch: i32 = -1
+    priv start: i32 = -1
+    priv writer: i32 = -1
+    priv reader: i32 = -1
+    priv pid: i32 = -1
+    priv bound: bool = false
+    priv gate: Gate = .Full
+    priv tried: bool = false
+    priv released: i64 = 0
+    priv joined: bool = false
+    priv removable: bool = false
+    priv digest: str = ""
+}
+
+priv fn handler_name() -> str needs { Os } fails { stage.Error } {
+    // stage.load identified this exact executable inode. The path supplies
+    // argv[0] only; execution uses the sealed copy from stage.recheck.
+    let data = std.bytes.Bytes.zeroed(4096)
+    let buf = data.slice_mut(0, 4096)
+    let n = Os.link(c"/proc/self/exe", mut buf)
+    if n <= 7 || n >= 4096 { fail invalid() }
+    let path = data.to_str_range(0, n.to_u64()) ?? fail invalid()
+    let end = path.len() - 7
+    if path.byte(end) != '/' || path[end..path.len()] != "/engine" { fail invalid() }
+    let parent = path[0..end]
+    "$parent/handler"
+}
+
+priv fn seal(fd: i32, bytes: [u8], end: i64, flags: i32) -> bool needs { Os } {
+    fd >= 0 && write_file(fd, bytes, end) && Os.fcntl(fd, ADD_SEALS, flags) == 0 &&
+        Os.fcntl(fd, GET_SEALS, 0) == flags
+}
+
+priv fn bootstrap_child(fds: Vec<i32>) needs { Os } {
+    // Duplicate above the reserved range first, even if an input already
+    // occupies a destination. No inherited DB, control or operator channel.
+    let copies: Vec<i32> = []
+    for i in 0..fds.len() {
+        let fd = Os.fcntl(fds[i], 1030, 12) // F_DUPFD_CLOEXEC
+        if fd < 12 { return }
+        copies.push(fd)
+    }
+    for i in 0..copies.len() {
+        let slot = 3 + i.to_i32()
+        if Os.dup2(copies[i], slot) != slot { return }
+    }
+    if Os.close_range(12, std.u32.MAX, 0) != 0 { return }
+    let sink = Os.open(-100, "/dev/null\u{0}", 2, 0)
+    if sink < 0 || Os.dup2(sink, 0) != 0 || Os.dup2(sink, 1) != 1 || Os.dup2(sink, 2) != 2 { return }
+    if sink > 2 { close(sink) }
+    if Os.setsid() < 0 { return }
+    let _ = Os.exec(c"/proc/self/exe", c"wharfie:activity-guard")
+}
+
+priv fn start_guard(mut h: Handle, image: i32) needs { Os } fails { stage.Error } {
+    let control: i32 = -1
+    let proof: i32 = -1
+    if Os.pipe(mut control, mut h.writer, 0x80800) != 0 { fail io() }
+    defer { close(control) }
+    if Os.pipe(mut h.reader, mut proof, 0x80800) != 0 { fail io() }
+    defer { close(proof) }
+    if !before(h.until) { fail io() }
+    let pid = Os.fork()
+    if pid < 0 { fail io() }
+    if pid == 0 {
+        bootstrap_child([h.spool, h.dir, h.launch, image, h.start, control, proof, h.frames, h.scratch])
+        Os.exit(120)
+    }
+    h.pid = pid
+}
+
+priv fn wait_byte(reader: i32, expected: u8, end: i64) -> bool needs { Os } {
+    let byte: Vec<u8> = [0]
+    while before(end) {
+        let n = Os.read(reader, mut byte)
+        if n == 1 { return byte[0] == expected && before(end) }
+        if n != -11 && n != -4 { return false }
+        pause()
+    }
+    false
+}
+
+// mkdirat returns no fd. Use an unpublished random name and reserve a slot
+// before creating it. Pin with O_PATH before publishing the name or doing
+// the fallible read open. An unidentifiable entry is never ours to remove.
+priv fn create_directory(parent: i32, name: str, mut pin: i32) needs { Os, stage.Files } fails { stage.Error } {
+    let temp = private_name()?
+    let hidden = "$temp\u{0}"
+    let path = "$name\u{0}"
+    let reserve = Os.fcntl(parent, 1030, 3)
+    if reserve < 0 { fail io() }
+    let created = Os.mkdir(parent, hidden, 448)
+    close(reserve)
+    if created != 0 { fail io() }
+    let reference = Os.open(parent, hidden, REFERENCE, 0)
+    if !private_dir(reference) {
+        close(reference)
+        fail io()
+    }
+    if Os.rename(parent, hidden, path, NOREPLACE) != 0 {
+        if directory_matches(parent, temp, reference) { let _ = Os.unlink(parent, hidden, 512) }
+        close(reference)
+        fail io()
+    }
+    pin = reference
+    let opened = Os.open(parent, path, DIRECTORY, 0)
+    if !same_inode(pin, opened, 0x41c0) {
+        close(opened)
+        fail io()
+    }
+    pin = opened
+    close(reference)
+}
+
+priv fn prepare_files(mut h: Handle) needs { Os, stage.Files } fails { stage.Error } {
+    let prior = Os.umask(63)
+    defer { let _ = Os.umask(prior) }
+    h.removable = true
+    let name = h.name.clone()
+    create_directory(h.spool, name, mut h.dir)?
+    h.frames = Os.open(h.dir, "frames\u{0}", 0xa00c2, 384) // RDWR | EXCL | CREAT | NOFOLLOW | CLOEXEC
+    if h.frames < 0 { fail io() }
+    create_directory(h.dir, "scratch", mut h.scratch)?
+}
+
+priv fn setup(mut h: Handle, spool: str, config: Settings) needs { Os, stage.Files } fails { stage.Error } {
+    if spool.len() < 2 || spool.byte(0) != '/' { fail io() }
+    let parent = stage.Files.directory(spool)
+    defer { close(parent) }
+    if !private_dir(parent) { fail io() }
+    h.spool = Os.open(parent, ".\u{0}", DIRECTORY, 0)
+    if h.spool < 0 { fail io() }
+    prepare_files(mut h)?
+    // A host without usable user xattrs cannot retain exit evidence. Probe
+    // the receipt's full capacity on this inode before declaring readiness.
+    if Os.attach(h.frames, c"user.wharfie.guard", std.bytes.Bytes.zeroed(2048), 1) != 0 ||
+        Os.detach(h.frames, c"user.wharfie.guard") != 0 || Os.fsync(h.frames) != 0 ||
+        Os.fsync(h.dir) != 0 || Os.fsync(h.spool) != 0 { fail io() }
+    let payload = stage.recheck(h.app)?
+    let image = Os.memfd(c"activity", 3)
+    defer { close(image) }
+    if !seal(image, payload, h.until, SEALED) || Os.chmod(image, 320) != 0 { fail io() }
+    let fields: Vec<codec.Member> = [
+        member("name", .String(h.name.clone())), member("path", .String(handler_name()?)),
+        member("setting", .String(config.witness.clone())),
+        member("digest", .String(codec.sha256_hex(payload))),
+        member("until", .String("${h.until}"))
+    ]
+    h.launch = Os.memfd(c"launch", 3)
+    if !seal(h.launch, encoded(.Object(move fields))?, h.until, SEALED) { fail io() }
+    h.start = Os.memfd(c"start", 3)
+    if h.start < 0 { fail io() }
+    start_guard(mut h, image)?
+    if !wait_byte(h.reader, 'R', h.until) { fail io() }
+}
+
+/// Spool is an already authenticated, owned private directory under the
+/// bound root. The owner must have no unrelated children or competing waiters.
+pub fn prepare(app: stage.Stage, spool: str, config: Settings) -> Handle needs { Os, stage.Files } fails { stage.Error } {
+    let now = Os.now()
+    if now < 0 || Os.disposition(17, 0) != 0 ||
+        Os.disposition(13, 1) != 0 || Os.subreaper(1) != 0 { fail io() }
+    let h = Handle { app: app.clone(), name: private_name()?, until: now + PREPARATION, owner: Os.getpid() }
+    try {
+        setup(mut h, spool, config)?
+        move h
+    } catch {
+        e => {
+            let _ = cleanup(mut h)
+            fail e
+        }
+    }
+}
+
+priv fn ready(h: Handle) -> bool needs { Os } {
+    h.owner == Os.getpid() && !h.tried && !h.joined && before(h.until) &&
+        h.pid > 1 && Os.peek(h.pid, PEEK) == 0
+}
+
+/// Recheck after the prepared barrier and immediately before claim.
+pub fn check(h: Handle) needs { Os, stage.Files } fails { stage.Error } {
+    let _ = stage.recheck(h.app)?
+    if !linked(h.spool, h.name, h.dir, h.frames) || !fresh(h.dir, h.scratch, h.until) ||
+        !ready(h) { fail io() }
+}
+
+/// Supply the exact durable STARTED value off-channel. No app execution or
+/// delivery is possible while the separate one-shot release is outstanding.
+pub fn bind(mut h: Handle, start: codec.Value) needs { Os, stage.Files } fails { stage.Error } {
+    if h.bound || !ready(h) { fail io() }
+    let body = start_body(start)?
+    if text(start, "revisionId")? != h.app.revision_id { fail invalid() }
+    let frame = std.bytes.Bytes.new()
+    frame.push_u32_be(body.len().to_u32())
+    frame.push_bytes(body)
+    if !seal(h.start, frame, h.until, SEALED - 1) { fail io() }
+    check(h)?
+    h.bound = true
+}
+
+/// Only inside the caller's post-commit fence check. No waiting, retries,
+/// app writes or file preparation in this critical section. F_SEAL_SEAL
+/// consumes the send right even if a caller accidentally copied the ticket.
+pub fn release(mut h: Handle) -> bool needs { Os } {
+    if !h.bound || !ready(h) { return false }
+    h.tried = true
+    if Os.fcntl(h.start, ADD_SEALS, 1) != 0 { return false }
+    let now = Os.now()
+    if now < 0 || now >= h.until { return false }
+    h.removable = false
+    h.released = now
+    if !send_token(h, now) { return false }
+    // A guard first scheduled after cutoff needs independent evidence that
+    // the write already succeeded. Only the last signal window can straddle
+    // cutoff. Publish a post-return upper bound in the shared launch offset;
+    // this never modifies the sealed bytes, waits for the guard or resends.
+    if now >= h.until - SIGNAL_WINDOW {
+        let sent_by = Os.now()
+        if sent_by >= now && sent_by < h.until { let _ = Os.seek(h.launch, sent_by, 0) }
+    }
+    true
+}

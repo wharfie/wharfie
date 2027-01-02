@@ -1,0 +1,72 @@
+namespace probe
+
+// The identity overlay is calculated from the verified staged inputs.
+// The synthetic identity-rows request has a different revision and cannot
+// be used to supply a replacement value to the store.
+priv fn replacement(app: stage.Stage, trial: str) -> str fails { stage.Error } {
+    let index: u64 = match trial {
+        "stale-generation" => 5
+        "swapped-domain" => 7
+        "sibling-step" => 8
+        _ => { return "" }
+    }
+    let projected = rows(stage.declaration(app)?, trial)?
+    if projected is .Array(items) {
+        if items.len() != 13 { fail stage.Error { code: "INTEGRITY" } }
+        if items[index] is .Object(members) {
+            for i in 0..members.len() {
+                if members[i].key == "id" {
+                    if members[i].value is .String(id) { return id.clone() }
+                }
+            }
+        }
+    }
+    fail stage.Error { code: "INTEGRITY" }
+}
+
+priv fn inspect_copy(op: str, trial: str) needs { stage.Files, ledger.Os, ledger.Sql, std.sys.Stdio } fails { ledger.Error, stage.Error, std.sys.IoError } {
+    let bad = ledger.Error { code: "INTEGRITY" }
+    let input = std.sys.Stdio.read_all_bytes(1)?
+    if input.len() != 0 { fail bad }
+    let app = stage.offline()?
+    let path = stage.Files.env(c"WHARFIE_DATA_ROOT") ?? fail bad
+    let root = path.to_str() ?? fail bad
+    let descriptor = stage.Files.env(c"WHARFIE_PORTABLE_DESCRIPTOR") ?? fail bad
+    let file = descriptor.to_str() ?? fail bad
+    let suffix = "/stage/descriptor.json"
+    if file.len() <= suffix.len() { fail bad }
+    let base = file[0..file.len() - suffix.len()]
+    if file != "${base}${suffix}" ||
+        (root != "$base/completed-copy" && root != "$base/unreleased-copy" && root != "$base/link-copy") {
+        fail bad
+    }
+    let editing = op == "mutate"
+    let store = ledger.open(root, app, editing)?
+    defer { ledger.close(store) }
+    if editing {
+        ledger.damage(store, app, trial, replacement(app, trial)?)?
+        return
+    }
+    let raw = ledger.physical(store, app, op, trial)?
+    let document = codec.decode(raw) ?? fail bad
+    let bytes = codec.canonical(document) ?? fail bad
+    if bytes.len() > 65536 { fail bad }
+    framed(bytes)?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() > 0 && (args[0] == "decode" || args[0] == "canonical" || args[0] == "identity-rows") {
+        let status = offline(args) ?? return 2
+        return status
+    }
+    if args.len() != 2 { return 2 }
+    provide { stage.Files, ledger.Os, ledger.Sql } {
+        try {
+            inspect_copy(args[0], args[1])?
+            0u8
+        } catch {
+            _ => 2u8
+        }
+    }
+}

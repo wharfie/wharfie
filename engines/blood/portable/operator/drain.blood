@@ -1,0 +1,15 @@
+namespace portable
+
+priv fn drain_command(root: str, app: stage.Stage, epoch: i64) -> str needs { guard.Os, ledger.Os, ledger.Sql } fails { ledger.Error } {
+    let store = ledger.open(root, app, true)?
+    defer { ledger.close(store) }
+    let prior = ledger.observe(store, app)?
+    ledger.request_drain(store, app, prior, epoch)?
+
+    // A successor may already own the slot by the time we observe release.
+    // Each read ends before sleeping; only the worker can release.
+    while !ledger.drain_released(store, app, prior)? {
+        sleep_ms(10)
+    }
+    "{\"kind\":\"wharfie.portable.drain\",\"schemaVersion\":1,\"epoch\":$epoch}"
+}
