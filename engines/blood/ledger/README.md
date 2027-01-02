@@ -558,3 +558,8 @@ on the same connection.
   library `ce9b389d` passed all 167 controls. Eighteen other builds each
   removed or moved one journal, deadline, name or root lock guard, and the
   intended control failed in every one. They ran from a temporary branch.
+- [Removed guards after the second review](https://github.com/wharfie/wharfie/actions/runs/53310077410):
+  library `59c4a4fe` passed all 187 controls. Thirty-five other builds each
+  removed or moved one guard, including the 18 above, and the intended
+  control failed in every one. Without the minimum length, a journal that
+  claims zero pages crashed the process.
