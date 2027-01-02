@@ -111,6 +111,10 @@ bound available, even if the sibling stops immediately after publishing.
 An inconsistent interval fails with `IO`.
 
 For a successful exec at `E`, the observations establish `lower ≤ E ≤ upper`.
+`E` is the release of the close-on-exec status writer, before the handler's
+first instruction. Linux can defer that release from the image switch to
+the return to user mode. A traced exec releases it before the exec stop,
+so the hosted checks cannot measure that scheduling gap.
 The five-second limit has two consequences:
 
 - Accept only if the valid frame, EOF, clean exit and confirmed group reap
@@ -162,7 +166,8 @@ The [probe](probe/main.blood) emits canonical input on success to let the
 external check compare every returned byte. It reports a downstream
 `stage.request` or encoding error as `REQUEST` or `ENCODE` respectively.
 Only the mapper provider can satisfy the expected `MAPPER` refusal when
-the fixture echoes an empty, relative or 4097-byte path and exits zero.
+the fixture echoes an empty, relative or 4097-byte path, or the first of
+two paths, and exits zero.
 These are process checks; the full admission and two-engine matrices
 remain with #496 and #500.
 
@@ -238,6 +243,7 @@ second must execute the sealed original. A separate
 after expiry, successful cleanup with a parked sibling, fragmented maximum frames, short
 and oversized replies, malformed schemas, invalid path claims, later bytes,
 stalls, signal death, a TERM-resistant helper and nested scratch debris
-including symlinks. An authenticated invalid executable exercises `ENOEXEC`,
+including symlinks. One valid mapping starts the operator with `SIGCHLD`
+ignored. An authenticated invalid executable exercises `ENOEXEC`,
 the failure write, `IO` and reap without a handler launch. Private arguments
 and streams stay on the runner.
