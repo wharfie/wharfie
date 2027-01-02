@@ -78,6 +78,37 @@ jobs:
           cat "$ROOT/refusal"
           grep -F codec "$ROOT/refusal"
           test ! -e "$ROOT/unexpected"
+      - name: Build and run the guide's handler
+        run: |
+          tools="$PWD/experiments/blood-runtime/toolchain"
+          readme="$PWD/sdk/blood/README.md"
+          mkdir -p "$ROOT/guide/handler"
+          cp -R "$ROOT/example/wharfie" "$ROOT/guide"
+          cd "$ROOT/guide"
+          # The guide's Blood blocks are these three files, in order.
+          awk -v names='workspace.blood handler/package.blood handler/main.blood' '
+            BEGIN { split(names, file, " ") }
+            /^```/ { on = ($0 == "```blood"); n += on; next }
+            on { print > (file[n]) }
+          ' "$readme"
+          cd handler
+          bash "$tools/build.sh" "$ROOT" handler.main "$ROOT/greeter"
+          python3 -I - "$ROOT/greeter" <<'EOF'
+          import json, struct, subprocess, sys
+          ids = ["wrv1_" + "v" * 43, "wfr_" + "r" * 43, "wfi_" + "i" * 43]
+          start = json.dumps({
+              "protocol": "wharfie.activity", "protocolVersion": 1, "type": "start",
+              "revisionId": ids[0], "runId": ids[1], "invocationId": ids[2],
+              "attemptId": "wla_" + "a" * 43, "activityId": "greet", "fencingToken": "fence",
+              "input": {"name": "Ada"}, "caller": {"metadata": {}},
+          }).encode()
+          output = subprocess.run(
+              [sys.argv[1]], input=struct.pack(">I", len(start)) + start, timeout=10, check=True,
+              env={"WHARFIE_NATIVE_MODE": "activity"}, stdout=subprocess.PIPE,
+          ).stdout
+          result = {"greeting": "Hello, Ada", "key": ["greeter", *ids]}
+          assert json.dumps(result, separators=(",", ":")).encode() in output, output
+          EOF
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: blood-sdk-${{ matrix.copy }}

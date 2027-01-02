@@ -29,6 +29,12 @@ pub fn reply(input: Option<std.json.Value>) -> u8 needs { std.sys.Stdio } fails 
 /// What the host asked for. The fencing token stays inside the SDK.
 pub struct Call {
     pub activity: str
+    /// This ID and the next two are the same for every attempt at this call. An idempotency key
+    /// needs all three, because an invocation ID need only be unique within its run.
+    pub revision_id: str
+    pub run_id: str
+    pub invocation_id: str
+    /// New for every attempt.
     pub attempt_id: str
     pub input: std.json.Value
     pub deadline_unix_ms: Option<u64>
@@ -294,18 +300,19 @@ priv fn read_start(body: [u8]) -> Call fails { Invalid } {
     }
     closed(message, names)?
     check_envelope(message, "start")?
-    check_typed_id(message, "attemptId", "wla_")?
-    check_typed_id(message, "revisionId", "wrv1_")?
-    check_typed_id(message, "runId", "wfr_")?
-    check_typed_id(message, "invocationId", "wfi_")?
     let fence = string(message, "fencingToken")?
     if fence.len() == 0 || fence.len() > 512 { fail Invalid {} }
     if canonical(field(message, "caller")?)? != r#"{"metadata":{}}"# { fail Invalid {} }
     let input = field(message, "input")?
     if !within(input, AUTHORED_DEPTH) { fail Invalid {} }
     Call {
-        activity: identifier(message, "activityId")?, attempt_id: string(message, "attemptId")?,
-        input: move input, deadline_unix_ms: deadline
+        activity: identifier(message, "activityId")?,
+        revision_id: typed_id(message, "revisionId", "wrv1_")?,
+        run_id: typed_id(message, "runId", "wfr_")?,
+        invocation_id: typed_id(message, "invocationId", "wfi_")?,
+        attempt_id: typed_id(message, "attemptId", "wla_")?,
+        input: move input,
+        deadline_unix_ms: deadline,
     }
 }
 
@@ -324,7 +331,7 @@ priv fn check_envelope(message: std.json.Value, kind: str) fails { Invalid } {
 }
 
 // A prefix and the 43 base64url characters of a SHA-256.
-priv fn check_typed_id(message: std.json.Value, key: str, prefix: str) fails { Invalid } {
+priv fn typed_id(message: std.json.Value, key: str, prefix: str) -> str fails { Invalid } {
     let id = string(message, key)?
     if !id.starts_with(prefix) || id.len() != prefix.len() + 43 { fail Invalid {} }
     for i in 0..id.len() {
@@ -332,6 +339,7 @@ priv fn check_typed_id(message: std.json.Value, key: str, prefix: str) fails { I
         let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
         if !letter && !(c >= '0' && c <= '9') && c != '_' && c != '-' { fail Invalid {} }
     }
+    id
 }
 
 priv fn check_error(error: std.json.Value) fails { Invalid } {
