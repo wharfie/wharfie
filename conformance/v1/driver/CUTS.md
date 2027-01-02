@@ -135,8 +135,13 @@ first observed byte of each private read, public reply and instrumented
 fire hit. A fire visible before D still fails if its stored timestamp is
 D and dispatch waits until D. Check the samples against the independent
 hit time. Apply the [O/R/X inequalities](../timer-replay-01.md#real-dispatch-proof)
-at the worst ends of the clock interval, including timestamp precision.
-Check the earlier launch syscall as well as image exec. Compare all five
+at the worst ends of the clock interval. Whole-millisecond truncation does
+not move D. Check the earlier launch syscall as well as image exec: the
+grant fails only when it is provably before D, while an inconclusive exec
+still fails. Refuse a real STARTED time later than its launch grant.
+Space the public reads and finish the last before D. A fire committed
+after that read but falsely dated D is caught by the instrumented hit
+time; release polling cannot see it. Compare all five
 physical-to-committed fence bindings across the three paired runs; a
 collision only at verify must also fail.
 
