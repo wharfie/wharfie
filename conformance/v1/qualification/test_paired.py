@@ -190,7 +190,7 @@ class Paired(unittest.TestCase):
         @contextmanager
         def arguments(name, *_):
             spend(1000)
-            yield [name], None if name == "controls" else stores()
+            yield [name], None if name == "controls" else stores(name)
             spend(1000)
 
         def invoke(argv, env, timeout):
@@ -223,8 +223,11 @@ class Paired(unittest.TestCase):
         output = self.path / "output"
         for name in provenance.REPORTS:
             with self.subTest(name=name), self.producer(output, rejected=name), \
-                    self.assertRaisesRegex(Rejected, "^incomplete-producer$"):
-                paired.produce(self.path, self.artifact, self.origin, {}, {})
+                    patch.object(paired, "failure", wraps=paired.failure) as failure:
+                with self.assertRaisesRegex(Rejected, "^incomplete-producer$"):
+                    paired.produce(self.path, self.artifact, self.origin, {}, {})
+                # Every other report must be accepted, or this would prove nothing.
+                self.assertEqual([call.args[0] for call in failure.call_args_list], [name])
             self.assertFalse(self.artifact.exists() or output.exists())
 
     def test_command_bindings(self):
