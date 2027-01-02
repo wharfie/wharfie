@@ -173,8 +173,10 @@ def good_wire(t):
     same(result, t.history.inspect(t.authority), "wire-complete")
     bounds = due_bounds(due, offset, correlate(), t.ids.delay)
     verify = t.observer.apps[1]
-    require(verify.unix_ms >= due and not provably_early(t.observer.releases[verify.pid], bounds),
-            "early-wire-release")
+    # As for a real takeover, an exec that one permitted clock offset places
+    # before D proves nothing, and a grant fails only when all of them do.
+    require(verify.unix_ms >= due and verify.at*1000 >= bounds[1]
+            and not provably_early(t.observer.releases[verify.pid], bounds), "early-wire-release")
     t.mark("inspect-completed")
     t.output()
     t.drain(worker)

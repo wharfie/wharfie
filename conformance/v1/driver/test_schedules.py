@@ -17,8 +17,9 @@ from probes import finish_run
 from processes import until
 from recovery import fire_cut
 from run import calibrate, peer
-from schedules import Transcripts, dispatch, due_bounds, provably_early, success, watch_wait
-from trial import HISTORY, Trial, create, fresh
+from schedules import (Transcripts, clock_step, dispatch, due_bounds, invocation, provably_early, sleep_until,
+                       success, watch_wait)
+from trial import HISTORY, Trial, correlate, create, fresh
 from wire import good_wire, variant
 
 
@@ -49,6 +50,52 @@ class Schedules(unittest.TestCase):
         # Every other fact agrees with the early schedule, including D.
         self.assertEqual(t.history.timer["dueAtUnixMs"], stamp["scheduled"] + t.ids.delay)
         self.assertEqual(replay["actions"][-1], "worker")
+
+    def test_wire_exec_inside_the_clock_interval_is_inconclusive(self):
+        # Every wall time is right and the grant is not provably early. Only
+        # the worst-case end of the interval can refuse this exec.
+        with peer(options) as cfg, tempfile.TemporaryDirectory() as directory:
+            selected = variant(cfg, Path(directory), "split")
+            with patch("wire.due_bounds", return_value=(0, float("inf"))), \
+                    self.assertRaisesRegex(Violation, "^early-wire-release$"), \
+                    fresh(selected, "wire-01", "split") as t:
+                good_wire(t)
+        self.assertEqual(t.history.current["status"], "COMPLETED")
+
+    def test_correlation_keeps_the_tightest_sample(self):
+        # A 2 ms pause falls before or after every clock reading but one.
+        offset, readings = 7_000_000_000, []
+        for n in range(8):
+            before, after = (100, 200) if n == 5 else (2_000_000, 0) if n % 2 else (0, 2_000_000)
+            start = n*10_000_000
+            readings += [start, start+before+offset, start+before+after]
+        clock = iter(readings)
+        fake = SimpleNamespace(monotonic_ns=lambda: next(clock), time_ns=lambda: next(clock))
+        with patch("trial.time", fake):
+            self.assertEqual(correlate(), (offset-200, offset+100))
+
+    def test_takeover_target_survives_the_largest_accepted_clock_step(self):
+        due = 1_000_000
+        for delay in (2000, 60_000):
+            # The offset can have been this much lower before the invocation.
+            bounds = due_bounds(due, (-clock_step(delay), 0), (0, 0), delay)
+            for trial in ("before", "after"):
+                invoked, _ = invocation(trial, due, delay)
+                with self.subTest(delay=delay, trial=trial):
+                    dispatch(trial, delay, *bounds, invoked, invoked+1, max(invoked+2, bounds[1]))
+        now, sleeps = 1000, []
+
+        def sleep(seconds):
+            nonlocal now
+            sleeps.append(seconds)
+            now += max(1, int(seconds*900))  # the wall clock runs slower
+
+        with patch("schedules.wall", lambda: now), patch("schedules.time.sleep", sleep):
+            sleep_until(2000, 1000)
+            self.assertEqual(now, 2000)
+            self.assertGreater(len(sleeps), 1)
+            with self.assertRaisesRegex(Violation, "^wall-jump$"):
+                sleep_until(3001, 1000)
 
     def test_future_start_is_refused_at_the_grant(self):
         with peer(options, "future-start") as cfg:

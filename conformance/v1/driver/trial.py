@@ -12,7 +12,7 @@ from contract import (HERE, IDs, MANIFEST, MIB, SCHEDULES, WATCHDOG, canonical, 
                       integer, measured, read, require, same, schedule, sha)
 from oracle import History, document, public
 from processes import (Command, EntryAudit, Observer, SETTING, SIGNAL_CALLS, accepted_bytes, buffers,
-                       compose, guard_signals, int32, launch_audit, signal_target, until)
+                       compose, guard_signals, int32, launch_audit, opened, signal_target, until)
 
 HISTORY = MANIFEST["history"]
 NEGATIVE = MANIFEST["negative"]["history"]
@@ -39,11 +39,19 @@ def create(path, data):
 
 
 def correlate():
-    """Lower/upper bounds on realtime minus monotonic, in nanoseconds."""
-    lower = time.monotonic_ns()
-    reading = time.time_ns()
-    upper = time.monotonic_ns()
-    return reading-upper, reading-lower
+    """Lower/upper bounds on realtime minus monotonic, in nanoseconds.
+
+    Each sample is a complete proof, but a pause inside one widens it. Keep
+    the tightest of a few consecutive ones. An engine's own margin can be a
+    single millisecond, and our scheduling must not consume it.
+    """
+    samples = []
+    for _ in range(8):
+        lower = time.monotonic_ns()
+        reading = time.time_ns()
+        upper = time.monotonic_ns()
+        samples.append((reading-upper, reading-lower))
+    return min(samples, key=lambda sample: sample[1]-sample[0])
 
 
 def build(args):
@@ -384,6 +392,9 @@ class Trial:
     def receipt(self, worker, op):
         def acquired(command):
             require(command.proc.returncode is None, "acquisition-alive")
+            # A line that never stopped at the audit has no order against its
+            # commit. Fail it instead of skipping the check.
+            require(self.observer.check_receipt is None or command.acquired, "acquisition-commit")
             command.line = bytes(command.out)
             command.epoch = self.epoch + 1
             same(self.read_public(command, command.line), document("worker", epoch=command.epoch),
@@ -424,7 +435,7 @@ class Trial:
         accepted = bytearray()
 
         def reply(pid, number, args):
-            target = os.stat(f"/proc/{pid}/fd/{int32(args[0])}")
+            target = opened(f"/proc/{pid}/fd/{int32(args[0])}", os.stat)
             if not os.path.samestat(target, os.fstat(command.proc.stdout.fileno())):
                 return
             vectors = buffers(pid, number, args)

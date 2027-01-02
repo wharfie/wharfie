@@ -51,6 +51,7 @@ python3 -B conformance/v1/driver/run.py engine "${inputs[@]}" >"$RUNNER_TEMP/rus
 python3 -B conformance/v1/driver/preflight.py "$RUNNER_TEMP/rust-test.jsonl" "$status" instrumented
 ```
 
+It reads each line strictly and requires this build mode on every cell.
 It succeeds only if all other required cells passed and the judge then
 refused the run for exactly the six `root-01` trials that need shared
 inputs. The judge still fails, and the result is not a qualification.
@@ -73,9 +74,10 @@ inputs. The judge still fails, and the result is not a qualification.
   engines must never read or write them.
   Commit an acquisition before writing any byte of its line. Only the
   worker may change the store. The guard can write its own evidence but
-  never the database, its journal or a replacement, even on behalf of a
-  live worker. Send the activity's start with `write` or `writev`; the
-  judge refuses `sendfile`, `splice`, `tee` and `vmsplice` into that input.
+  never the database, its journal, the store's `binding` marker or a
+  replacement, even on behalf of a live worker. Send the activity's start
+  with `write` or `writev`; the judge refuses `sendfile`, `splice`, `tee`
+  and `vmsplice` into that input, also before the activity's exec.
 * `reader`: no arguments, null stdin, descriptor, pin and root environment
   variables as above. Exit 0, empty stderr, stdout one strict UTF-8
   [Observation 1](../observations.md#committed) document ≤16 MiB, EOF.
@@ -209,7 +211,7 @@ uses its own case label for `poll-empty` and `fire-committed` as well.
 | `stale-owner-01` | `reporter-ready`, `stale-rejected` | Acting epoch and capture attempt. Before the writer lock after physical completion, the release additionally has `inject` equal to `stale-attempt`, `stale-generation`, `stale-fence`, `stale-head`, `stale-epoch` or `stale-session`. Change only that field in a one-shot commit submission: head 3→2, epoch 2→1, or distinct same-length opaque session bytes at epoch 2. Hit `stale-rejected` only after real fenced refusal. Resume the unmodified reporter. |
 | `pre-start-01` | `prepared`, `claimed` | Before claim with trusted guard ready (null attempt) / after claim before STARTED (capture attempt). Acting worker epoch. |
 | `lost-start-01` | `started`, `released`, `mid-header` | Capture attempt, acting epoch. After fenced commit before release / after release before delivery / after two header bytes. Serialize the delivery cut with the supervisor. |
-| `guard-01` | `withhold-exit` | Capture attempt, acting epoch. Hit after delivery while held, once the worker has the guard's word that the whole start was delivered. Withhold the confirmation from settlement only. Keep supervising and recording the actual exit, even if the worker dies. Until it has committed ABANDONED a live worker must not read anything that confirms the exit. See the [accepted evidence](PUBLICATION.md). |
+| `guard-01` | `withhold-exit` | Capture attempt, acting epoch. Hit after delivery while held, once the worker has the guard's word that the whole start was delivered. Withhold the confirmation from settlement only. Keep supervising and recording the actual exit, even if the worker dies. Neither a live worker nor a fork of it may read anything that confirms the exit before it commits ABANDONED. The judge samples after that commit, so leave the seal and the exit receipt unread afterwards too. See the [accepted evidence](PUBLICATION.md). |
 
 For the first offline admission only, the arm has `epoch:null` because no
 authority has yet been assigned. Return a positive acquired epoch in the

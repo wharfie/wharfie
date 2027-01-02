@@ -26,12 +26,15 @@ from contract import (MIB, VERIFICATION, WATCHDOG, Violation, canonical, decoded
                       packed, require, same, sha)
 
 libc = ctypes.CDLL(None, use_errno=True)
-TRACEME, CONT, SETOPTIONS, GETEVENTMSG = 0, 7, 0x4200, 0x4201
+TRACEME, CONT, SETOPTIONS, GETEVENTMSG, GETSIGINFO = 0, 7, 0x4200, 0x4201, 0x4202
 TRACE_FORK_VFORK_CLONE_EXEC = 2 | 4 | 8 | 16
 TRACEEXIT, EVENT_EXIT = 64, 6
 TRACESECCOMP, EVENT_SECCOMP = 0x80, 7
 SYSCALL, GET_SYSCALL_INFO, TRACESYSGOOD = 24, 0x420e, 1
 EXITKILL = 1 << 20
+# read, pread64, readv, recvfrom, recvmsg, preadv, recvmmsg, preadv2. These
+# only return bytes to their caller. Linux x86-64, like every number here.
+RECEIVE = frozenset((0, 17, 19, 45, 47, 295, 299, 327))
 CONTROL = "WHARFIE_TEST_CONTROL_FD"
 MODE = "WHARFIE_NATIVE_MODE"
 SETTING = "WHARFIE_SETTING_WITNESS"
@@ -59,6 +62,36 @@ def traced_child():
         os._exit(125)
 
 
+class ClosedDescriptor(FileNotFoundError):
+    """A stopped call names a descriptor that its task has not opened."""
+
+
+def opened(path, look=os.readlink):
+    """Look through a stopped task's descriptor link in /proc."""
+    try:
+        return look(path)
+    except FileNotFoundError:
+        raise ClosedDescriptor(errno.ENOENT, "descriptor is not open") from None
+
+
+def left_stop(pid):
+    """Has a task left a stop that we never resumed? Only dying does that.
+
+    It may be on its way out or already wait at its exit event. The observer
+    still needs the kernel's own reports of the death.
+    """
+    info = (ctypes.c_int * 32)()  # siginfo_t: signal, errno, code, ...
+    if libc.ptrace(GETSIGINFO, pid, 0, ctypes.byref(info)) != 0:
+        return ctypes.get_errno() == errno.ESRCH
+    return info[2] == EVENT_EXIT << 8 | signal.SIGTRAP
+
+
+def refused(result):
+    # A sibling could still open that number before the call runs. Only the
+    # kernel's refusal shows that the call had nothing to act on.
+    require(result < 0, "closed-descriptor")
+
+
 class Filter(ctypes.Structure):
     _fields_ = [("length", ctypes.c_ushort), ("instructions", ctypes.c_void_p)]
 
@@ -73,7 +106,15 @@ class EntryAudit:
     """
 
     def __init__(self, numbers, check):
-        self.check = check
+        def checked(pid, number, args):
+            try:
+                return check(pid, number, args)
+            except ClosedDescriptor:
+                if left_stop(pid):
+                    raise  # a dying task's empty table says nothing about its call
+                return refused
+
+        self.check = checked
         self.numbers = frozenset(numbers)
         # Linux x86_64 seccomp_data.nr, classic BPF sock_filter instructions.
         ops = [(0x20, 0, 0, 0)]  # LD W ABS
@@ -122,23 +163,25 @@ def compose(*audits):
     return EntryAudit(set().union(*(a.numbers for a in active)), check)
 
 
-class LostEntry(Violation):
-    """The kernel reported a pre-execution stop but the task disappeared."""
+class LostStop(Violation):
+    """The kernel reported this stop but the task had left it."""
 
 
 def syscall_stop(pid, audit):
     # Linux ptrace_syscall_info: u8 op, u32 arch, union at offset 24.
     info = (ctypes.c_uint64 * 12)()
+    role = "audit-stop-" if audit else "writer-stop-"
     length = libc.ptrace(GET_SYSCALL_INFO, pid, ctypes.sizeof(info), ctypes.byref(info))
     if length < 0:
         error = ctypes.get_errno()
-        if audit and error == errno.ESRCH:
-            raise LostEntry("audit-stop-lost")
-        reason = {errno.ESRCH: "lost", errno.EINTR: "interrupted"}.get(error, "unavailable")
-        raise Violation(("audit-stop-" if audit else "writer-stop-") + reason)
+        if error == errno.ESRCH:
+            raise LostStop(role + "lost")
+        raise Violation(role + ("interrupted" if error == errno.EINTR else "unavailable"))
     require(length >= 24, "syscall-header-short")
     require(info[0] >> 32 == 0xc000003e, "syscall-architecture")
     op = info[0] & 255
+    if op == 0 and left_stop(pid):
+        raise LostStop(role + "lost")  # no call at an exit event
     if audit:
         require(op == 3 and length >= 84, "audit-entry-incomplete")
         require(info[3] == info[10] & 0xffffffff, "audit-tag")
@@ -151,7 +194,12 @@ def syscall_stop(pid, audit):
 def sample(pid, address, size):
     """Read a bounded syscall argument at a stop of our own test child."""
     with open(f"/proc/{pid}/mem", "rb", buffering=0) as memory:
-        return os.pread(memory.fileno(), size, address)
+        data = os.pread(memory.fileno(), size, address)
+    if size and not data:
+        # An unmapped address is an I/O error. Only a task whose memory is
+        # already gone reads as empty.
+        raise ProcessLookupError(errno.ESRCH, "task memory is gone")
+    return data
 
 
 def thread_group(pid):
@@ -240,13 +288,15 @@ class GuardChannel:
         self.fed = {}
 
     def feed(self, name, pid, number, args):
-        """Count what the guard puts in each pipe before a delivery hit.
+        """Record what the guard puts in each pipe until its child's exec.
 
-        The guard can fill the input before we see its child exec, so the
-        pipe cannot be recognized yet. Keep every candidate by kernel name.
+        The guard can fill the input before we see that exec, so the pipe
+        cannot be recognized yet. Keep every candidate by kernel name. Then
+        `Observer.adopt` takes over the input's record and `channel_write`
+        extends it, so a write still in flight at the exec counts once.
+        `buffers` refuses a kernel copy, whose bytes we could not record.
         """
-        cuts = self.worker.cuts
-        if not self.release or not cuts or cuts[0]["boundary"] not in ("released", "mid-header"):
+        if self.release and self.release.app is not None:
             return
         vectors = buffers(pid, number, args)
         data = self.fed.setdefault(name, bytearray())
@@ -368,6 +418,7 @@ class RustChannel(GuardChannel):
         self.answers = self.heard = None
         self.received = bytearray()
         self.withheld = False
+        self.reading = set()  # tasks whose current read of the worker's end we record
 
     def grant(self, audit, pid, vectors, sending):
         if sending in self.complete:
@@ -450,33 +501,31 @@ class RustChannel(GuardChannel):
         return Confirmation(sent=bytes(self.answers[1:]), received=bytes(self.received) + receipt,
                             live=times.get(self.worker.proc.pid, float("inf")) > times[self.guard])
 
-    @dataclass
-    class HeaderReply:
-        gate: "RustChannel"
-        pid: int
-        vectors: list
-
-        def __call__(self, size):
-            if size > 0:
-                self.gate.header_ack = (self.gate.header_sent is True and size == 1
-                                        and accepted_bytes(self.pid, self.vectors, size, 1) == b"\x01")
-
-        def optional_on_kill(self):
-            # With one accepted permission the next read could be waiting
-            # for a plain guard's final seal. No reply has even been sent.
-            gate = self.gate
-            return (gate.worker.control is None and gate.permissions == 1 and gate.header_sent is None
-                    and gate.release.delivery is not None and gate.release.app is not None
-                    and any(length for _, length in self.vectors))
-
     def response(self, pid, number, args):
         # Read the guard's actual replies at the worker. The launch ACK
         # can be pending while the guard is parked at process creation.
+        record = self.reply(pid, number, args)
+        if record is None:
+            return
+        self.reading.add(pid)  # anything else is opaque to ReceiptReads
+
+        def returned(size):
+            self.reading.remove(pid)
+            record(size)
+
+        return returned
+
+    def reply(self, pid, number, args):
         if self.permissions == 2:
             return self.hear(pid, number, args)
         vectors = channel_buffers(pid, number, args)
         if self.permissions == 1:
-            return self.HeaderReply(self, pid, vectors)
+            def header(size):
+                if size > 0:
+                    self.header_ack = (self.header_sent is True and size == 1
+                                       and accepted_bytes(pid, vectors, size, 1) == b"\x01")
+
+            return header
 
         def received(size):
             if size <= 0:
@@ -786,12 +835,12 @@ class LaunchAudit(EntryAudit):
         # Any layout's committed files, whichever engine this is. The
         # synthetic peer publishes by renaming a whole image onto `peer`.
         if self.members is None:
-            from publication import DATABASE
+            from publication import DATABASE, MARKER
             self.members = set()
             if worker.root:
                 root = os.path.realpath(worker.root)
                 self.members = {os.path.join(root, name + suffix) for name in DATABASE.values()
-                                for suffix in ("", "-journal")}
+                                for suffix in ("", "-journal")} | {os.path.join(root, MARKER)}
         return self.members
 
     def publishes(self, worker, pid, number, args):
@@ -803,8 +852,10 @@ class LaunchAudit(EntryAudit):
                 names.append(lookup(pid, 2, args[1:]))
             elif number in (264, 265, 316):  # renameat*, linkat
                 names.append(lookup(pid, 257, args[2:]))
-            return not members.isdisjoint(names)
-        info = os.stat(self.target(pid, number, args))
+            # Exchanging a directory above a member replaces the member too.
+            return any(member == name or member.startswith(name + "/")
+                       for member in members for name in names)
+        info = opened(self.target(pid, number, args), os.stat)
         for name in members:
             with suppress(FileNotFoundError, NotADirectoryError):
                 if os.path.samestat(info, os.stat(name)):
@@ -835,7 +886,7 @@ class LaunchAudit(EntryAudit):
         if not worker:
             # The guard outlives a killed owner. Keep following its channel.
             if self.responders and (number in self.SEND or number in self.COPY):
-                gate = self.responders.get(os.readlink(self.target(pid, number, args)))
+                gate = self.responders.get(opened(self.target(pid, number, args)))
                 if isinstance(gate, RustChannel):
                     return gate.answer(pid, number, args)
             return
@@ -849,7 +900,7 @@ class LaunchAudit(EntryAudit):
             leader = thread_group(pid)
             fd = int32(args[0])
             if leader == owner and (self.responses or candidate):
-                name = os.readlink(f"/proc/{pid}/fd/{fd}")
+                name = opened(f"/proc/{pid}/fd/{fd}")
                 gate = self.responses.get(name)
                 if gate:
                     return gate.response(pid, number, args)
@@ -866,12 +917,12 @@ class LaunchAudit(EntryAudit):
             if gate and not gate.verified:
                 if isinstance(gate, BloodChannel) and fd == 7:
                     return gate.read_start(pid, number, args)
-                if os.readlink(f"/proc/{pid}/fd/{fd}") == gate.source:
+                if opened(f"/proc/{pid}/fd/{fd}") == gate.source:
                     return gate.transfer(self, pid, number, args, False)
             return
         leader = thread_group(pid)
         if number == 72:
-            info = os.stat(f"/proc/{pid}/fd/{int32(args[0])}")
+            info = opened(f"/proc/{pid}/fd/{int32(args[0])}", os.stat)
             gate = self.starts.get((info.st_dev, info.st_ino))
             if gate:
                 require(leader == owner, "dispatch-owner")
@@ -885,7 +936,7 @@ class LaunchAudit(EntryAudit):
             return
         if number in self.SEND or number in self.COPY:
             fd = self.target(pid, number, args)
-            name = os.readlink(fd)
+            name = opened(fd)
             if name == worker.reply and self.acquiring(worker, pid, number, args):
                 return False
             if worker.cuts and name == worker.control_name:
@@ -959,7 +1010,7 @@ class RequestInput(EntryAudit):
         super().__init__((0, 19), self.read)
 
     def read(self, pid, number, args):
-        if os.readlink(f"/proc/{pid}/fd/{int32(args[0])}") != self.pipe:
+        if opened(f"/proc/{pid}/fd/{int32(args[0])}") != self.pipe:
             return
         require(pid not in self.observer.io_stops, "input-read-stop")
         if number == 0:
@@ -1049,7 +1100,7 @@ PATH_FD = (5, 77, 78, 81, 91, 93, 138, 190, 193, 196, 199, 217)  # fd metadata, 
 def lookup(pid, number, args, *, resolve=True):
     """Resolve a stopped lookup in the child's actual cwd or directory fd."""
     if number in PATH_FD:
-        return os.readlink(f"/proc/{pid}/fd/{int32(args[0])}")
+        return opened(f"/proc/{pid}/fd/{int32(args[0])}")
     at = number in PATH_AT
     address = args[int(at)]
     # Linux also permits a null pathname for some AT_EMPTY_PATH calls.
@@ -1061,7 +1112,8 @@ def lookup(pid, number, args, *, resolve=True):
         fd = int32(args[0]) if at else -100  # AT_FDCWD
         source = "cwd" if fd == -100 else f"fd/{fd}"
         base = f"/proc/{pid}/{source}"
-        name = os.path.join(os.readlink(base) if resolve else base, name)
+        target = os.readlink(base) if fd == -100 else opened(base)
+        name = os.path.join(target if resolve else base, name)
     for prefix in ("/proc/self/", "/proc/thread-self/"):
         if name.startswith(prefix):
             name = f"/proc/{pid}/" + name[len(prefix):]
@@ -1147,7 +1199,7 @@ class FileInputs(EntryAudit):
                 return
             index = 4 if number == 9 else self.OTHER.get(number, 0)
             path = f"/proc/{pid}/fd/{int32(args[index])}"
-            info = os.stat(path)
+            info = opened(path, os.stat)
         if not stat.S_ISREG(info.st_mode):
             return
         key = info.st_dev, info.st_ino
@@ -1216,36 +1268,36 @@ class ReceiptReads(EntryAudit):
     """
 
     READS = (0, 17, 19, 295, 327)  # read, pread and their vectored forms
-    # recvmmsg, mmap and kernel copies hide the bytes. Index of the source fd.
-    OTHER = {299: 0, 9: 4, 40: 1, 275: 0, 276: 0, 326: 0}
+    # Socket receives, mmap and kernel copies, with the index of the source fd.
+    OTHER = {45: 0, 47: 0, 299: 0, 9: 4, 40: 1, 275: 0, 276: 0, 326: 0}
 
     def __init__(self, files):
         self.files, self.observer = files, files.observer
         self.data = {}
-        self.opaque = False
+        self.opaque = set()  # inodes read without showing us the bytes
         super().__init__((*self.READS, *self.OTHER), self.observe)
 
     def observe(self, pid, number, args):
         if number == 9 and args[3] & 32:  # MAP_ANONYMOUS
             return
         path = f"/proc/{pid}/fd/{int32(args[self.OTHER.get(number, 0)])}"
-        try:
-            info = os.stat(path)
-        except FileNotFoundError:
-            return  # not an open fd, so the call fails
+        info = opened(path, os.stat)
         obs = self.observer
-        if stat.S_ISSOCK(info.st_mode):
-            # RustChannel records ordinary reads of the guard's socket.
-            if number not in self.READS:
-                audit = obs.launchers.get(obs.caller(pid))
-                self.opaque |= bool(audit) and os.readlink(path) in audit.responses
-            return
         key = info.st_dev, info.st_ino
+        if stat.S_ISSOCK(info.st_mode):
+            # LaunchAudit sees each stop first. RustChannel records only the
+            # worker's own ordinary reads, so a fork's read, or a preadv2 at
+            # the current position, would take the seal without a trace.
+            audit = obs.launchers.get(obs.caller(pid))
+            gate = audit.responses.get(opened(path)) if audit else None
+            if isinstance(gate, RustChannel) and pid not in gate.reading:
+                self.opaque.add(key)
+            return
         source = self.files.sources.get(key)
         if source is None or thread_group(pid) == source[0]:
             return  # not guard evidence, or the guard itself
         if number not in self.READS:
-            self.opaque = True
+            self.opaque.add(key)
             return
         vectors = buffers(pid, number, args)
         data = self.data.setdefault(key, bytearray())
@@ -1266,9 +1318,9 @@ class ReceiptReads(EntryAudit):
         gate = obs.launchers[obs.caller(app.parent)].channels[app.parent]
         if not isinstance(gate, RustChannel):
             return None
-        require(not self.opaque, "unobserved-confirmation")
         info = os.fstat(transcript)
         other = info.st_dev, info.st_ino
+        require(self.opaque <= {other}, "unobserved-confirmation")
         return gate.confirmation(b"".join(data for key, data in self.data.items() if key != other))
 
 
@@ -1362,17 +1414,17 @@ class NoRequests(EntryAudit):
             require(leader in (app.parent, obs.caller(pid)) and name.startswith(self.root),
                     "effect-private-file")
 
-            def opened(result):
+            def made(result):
                 # An exclusive create can find the name taken. That call made
                 # nothing, so there is no file to account for.
                 if result >= 0:
                     self.created.add(name)
 
-            return opened
+            return made
         require(number in self.WRITES or number == 9, "unobserved-effect-io")
         fd = int32(args[4 if number == 9 else 0])
         path = f"/proc/{pid}/fd/{fd}"
-        name = os.readlink(path)
+        name = opened(path)
         if name == "/dev/null":
             return
         leader = thread_group(pid)
@@ -1438,7 +1490,8 @@ SIGNAL_WINDOW = .5
 
 def signal_target(pid, number, args):
     if number == 424:  # pidfd_send_signal
-        fields = Path(f"/proc/{pid}/fdinfo/{int32(args[0])}").read_text().splitlines()
+        fields = opened(f"/proc/{pid}/fdinfo/{int32(args[0])}",
+                        lambda path: Path(path).read_text()).splitlines()
         target, = [int(line.split()[1]) for line in fields if line.startswith("Pid:")]
         # PIDFD_SIGNAL_PROCESS_GROUP
         return -target if int32(args[3]) & 4 else target, int32(args[1])
@@ -1509,7 +1562,7 @@ class MapperTimeout(EntryAudit):
                 return
             command = obs.commands.get(obs.caller(pid))
             require(command is not None, "mapper-timeout-reap-order")
-            output = os.stat(f"/proc/{pid}/fd/{int32(args[0])}")
+            output = opened(f"/proc/{pid}/fd/{int32(args[0])}", os.stat)
             if not os.path.samestat(output, os.fstat(command.proc.stderr.fileno())):
                 return
             self.refusal = now
@@ -1723,6 +1776,7 @@ class Observer:
         self.live = set()
         self.audited = {}
         self.io_stops = {}
+        self.receiving = set()  # io_stops whose call can only return bytes
         self.commands = {}
         self.parked = set()
         self.initial = set()
@@ -1818,7 +1872,7 @@ class Observer:
         fd = int32(args[LaunchAudit.COPY.get(number, 0)])
         output = None
         if self.host_pipes:
-            name = os.readlink(f"/proc/{pid}/fd/{fd}")
+            name = opened(f"/proc/{pid}/fd/{fd}")
             output = self.host_pipes.get(name)
         if output is None and fd == 1 and self.stdout:
             # An ordinary Go activity may migrate from its exec thread.
@@ -1835,10 +1889,22 @@ class Observer:
 
         self.io_stops[pid] = accepted
 
+    def adopt(self, fd, fed):
+        """Continue the guard's record of this input pipe from the exec stop."""
+        name = os.readlink(f"/proc/self/fd/{fd}")
+        require(name not in self.host_pipes, "shared-host-channel")
+        # The queue can already hold a write whose return stop is still to
+        # come. Count queued bytes only if the guard never wrote here.
+        self.prefilled[name] = 0
+        if name not in fed:
+            self.prefilled[name], = struct.unpack("i", fcntl.ioctl(fd, termios.FIONREAD, bytes(4)))
+        self.host_pipes[name] = fed.setdefault(name, bytearray())
+
     def host_bytes(self, fd, expected, rule):
         name = os.readlink(f"/proc/self/fd/{fd}")
-        # A prefilled prefix at the exec stop is bound by the exact journal
-        # (or the held unread queue). Every later write is observed directly.
+        # The guard's own writes are all recorded, even before the exec. Any
+        # other prefix queued at the exec stop is bound by the exact journal
+        # (or the held unread queue).
         first = self.prefilled[name]
         require(first <= len(expected) and self.host_pipes[name] == expected[first:], rule)
 
@@ -2080,11 +2146,7 @@ class Observer:
             kind = os.fstat(self.inputs[pid]).st_mode
             require(stat.S_ISFIFO(kind) or stat.S_ISREG(kind), "host-channel")
             if stat.S_ISFIFO(kind):
-                name = os.readlink(proc / "fd/0")
-                require(name not in self.host_pipes, "shared-host-channel")
-                self.host_pipes[name] = bytearray()
-                self.prefilled[name], = struct.unpack("i", fcntl.ioctl(
-                    self.inputs[pid], termios.FIONREAD, bytes(4)))
+                self.adopt(self.inputs[pid], self.launchers[worker.proc.pid].channels[app.parent].fed)
             else:
                 self.file_inputs.bind(self.inputs[pid])
             if self.watch_input:
@@ -2127,12 +2189,13 @@ class Observer:
             self.early_stop.discard(pid)
             self.audited.pop(pid, None)
             code = os.waitstatus_to_exitcode(status)
-            pending = self.io_stops.get(pid)
-            if (code == -signal.SIGKILL and isinstance(pending, RustChannel.HeaderReply)
-                    and pending.pid == pid and pending.optional_on_kill()):
-                # SIGKILL can bypass the syscall-exit stop. A combined
-                # callback, write or required receipt must still fail closed.
-                del self.io_stops[pid]
+            if pid in self.receiving:
+                # SIGKILL, also from a sibling's exit_group, can bypass the
+                # syscall-exit stop. The task never ran again, so it learned
+                # nothing from this read. Credit no bytes: a proof that needs
+                # them still fails. A write may have taken effect, so it stays.
+                self.receiving.remove(pid)
+                self.io_stops.pop(pid, None)
             self.exits[pid] = code
             self.exit_times[pid] = time.monotonic()
             if pid in self.commands:
@@ -2197,18 +2260,29 @@ class Observer:
             require(audit is not None, "audit-unbound")
             try:
                 _, info = syscall_stop(pid, True)
-            except LostEntry:
+            except LostStop:
                 # This seccomp entry has never been resumed. Do not execute
                 # it. The only acceptable next reports are death reports.
                 self.lost_task(pid, "audit-stop-lost")
                 return
             require(info[3] in audit.numbers, "audit-syscall")
-            result = audit.check(pid, info[3], info[4:10])
+            try:
+                result = audit.check(pid, info[3], info[4:10])
+            except OSError:
+                # The task can also die while the audits read its /proc files.
+                # Its call will never run, so expect no return from it.
+                if not left_stop(pid):
+                    raise
+                self.io_stops.pop(pid, None)
+                self.lost_task(pid, "audit-stop-lost")
+                return
             if result is False:
                 self.parked.add(pid)
                 return
             if callable(result):
                 self.io_stops[pid] = combine([self.io_stops.get(pid), result])
+            if pid in self.io_stops and info[3] in RECEIVE:
+                self.receiving.add(pid)
             if self.pending_release and self.pending_release[0].at is None:
                 # Timestamp the entry stop after all independent audits have
                 # sampled the arguments, just before allowing the real send.
@@ -2219,10 +2293,19 @@ class Observer:
             # the next exec. Its exit must reach both independent checks.
             accept = self.io_stops.pop(pid, None)
             require(accept or pid in self.writers, "unexpected-writer")
-            op, info = syscall_stop(pid, False)
-            if accept:
-                require(op == 2, "io-exit-stop")
-                accept(ctypes.c_int64(info[3]).value)
+            optional = pid in self.receiving and pid not in self.writers
+            self.receiving.discard(pid)
+            try:
+                op, info = syscall_stop(pid, False)
+                if accept:
+                    require(op == 2, "io-exit-stop")
+                    accept(ctypes.c_int64(info[3]).value)
+            except (LostStop, OSError):
+                # As at its death, a read needs no result. A write does.
+                if not optional or not left_stop(pid):
+                    raise
+                self.lost_task(pid, "writer-stop-lost")
+                return
             if op == 1 and info[3] == 1 and int32(info[4]) == 1:
                 require(pid not in self.writing, "writer-stop-incomplete")
                 self.first_write.setdefault(pid, time.monotonic())
