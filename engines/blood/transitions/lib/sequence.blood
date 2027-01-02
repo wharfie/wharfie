@@ -1,5 +1,7 @@
 namespace ledger
 
+priv const MAX_REQUEST: u64 = 983040 // canonical {input,caller} bytes
+
 // Fold the ordered evidence first. Neither the mutable cursor nor an index
 // can select an activation, supply an output or certify an attempt.
 priv struct Invocation {
@@ -97,6 +99,15 @@ priv fn timer_json(timer: Timer) -> str {
     "{\"dueAtUnixMs\":${timer.due},\"firedAtUnixMs\":$fired,\"scheduledAtUnixMs\":${timer.scheduled},\"timerId\":\"${timer.id}\"}"
 }
 
+// ADR 0019: keep the verified completion or fire and its cursor. Only the
+// size of the next request or the sum for the next timer can decide this.
+// On replay both come from the same sealed event, outputs and plan.
+priv fn impossible(mut s: Track) {
+    s.status = "FAILED"
+    s.run_status = "FAILED"
+    s.disposition = if s.active.delay_ms > 0 { "TIMER_SUCCESSOR_FAILED" } else { "ACTIVITY_SUCCESSOR_FAILED" }
+}
+
 // Each output belongs to the activation just acted on. A completed activity
 // and its timer, or a fire and the selected successor, share one decision.
 priv fn advance(mut s: Track, value: codec.Value, now: i64) fails { Error } {
@@ -115,11 +126,7 @@ priv fn advance(mut s: Track, value: codec.Value, now: i64) fails { Error } {
         if s.timer.id != "" && s.timer.fired < 0 { fail corrupt() }
         let delay = next.delay_ms.to_i64()
         if delay > MAX_SAFE - now {
-            // ADR 0019: keep the verified completion or fire and its cursor.
-            // On replay now is that same event's sealed observation again.
-            s.status = "FAILED"
-            s.run_status = "FAILED"
-            s.disposition = if s.active.delay_ms > 0 { "TIMER_SUCCESSOR_FAILED" } else { "ACTIVITY_SUCCESSOR_FAILED" }
+            impossible(mut s)
             return
         }
         s.timer = Timer {
@@ -130,7 +137,13 @@ priv fn advance(mut s: Track, value: codec.Value, now: i64) fails { Error } {
         s.disposition = "TIMER_WAITING"
     } else {
         let selected = stage.select_input(s.workflow, ordinal, s.input, s.outputs) ?? fail corrupt()
-        let call = Invocation { ordinal, step: next.clone(), input: canonical(selected)? }
+        let input = canonical(selected)?
+        let request = "{\"caller\":$CALLER,\"input\":$input}"
+        if request.len() > MAX_REQUEST {
+            impossible(mut s)
+            return
+        }
+        let call = Invocation { ordinal, step: next.clone(), input: move input }
         s.calls.push(move call)
         s.status = "READY"
         s.disposition = "ACTIVITY_RUNNABLE"

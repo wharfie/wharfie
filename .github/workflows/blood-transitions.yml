@@ -74,6 +74,7 @@ jobs:
             go build -trimpath -buildvcs=false -ldflags "-X main.variant=$variant" \
               -o "$root/$variant" engines/blood/guard/fixtures/control.go
           done
-          sha256sum "$root"/{handler,failed,protocol-failed,effect-request-failed,request,logs}
+          go build -trimpath -buildvcs=false -o "$root/sized" engines/blood/transitions/fixtures/sized.go
+          sha256sum "$root"/{handler,failed,protocol-failed,effect-request-failed,request,logs,sized}
       - name: Exercise durable decisions and real evidence
         run: python3 -I -B -u engines/blood/transitions/trials.py "$RUNNER_TEMP/blood/engine" conformance/v1

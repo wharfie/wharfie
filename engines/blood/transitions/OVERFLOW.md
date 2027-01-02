@@ -1,4 +1,4 @@
-# A completed step whose next timer cannot start
+# A completed step whose successor cannot start
 
 For [#533](https://github.com/wharfie/wharfie/issues/533), apply
 [ADR 0019](../../../docs/architecture/decisions/0019-persisted-linear-workflow-continuations.md#successful-activity-output-and-its-continuation-commit-atomically)
@@ -43,7 +43,7 @@ lists only `FAILED / FAILED / FAILED` for failures, and the
 completed capture enters WAITING. Those schedules omit this ADR 0019
 outcome. The [first proof](../../../docs/architecture/dual-engine-first-proof.md#decisions-for-pr-01-and-local-v1)
 calls for preserving the successful activation. These Blood controls cover
-an activity settlement or a timer fire that enters a timer. The broader
+an activity settlement or a timer fire that enters either kind. The broader
 `successor-02` decision, including reconciliation, remains open.
 
 ## A later timer
@@ -57,6 +57,29 @@ step:
 - One `TIMER_FIRED` event and the timer's output at, for example, `wait/1`.
 - `TIMER_SUCCESSOR_FAILED`, error code `workflow-timer-successor-failed`
   and `FAILED / FAILED / null`: a timer step has no invocation.
+
+## The next activity's request
+
+The other measurement is the canonical `{input,caller}` of the next
+activity. Up to 983,040 bytes it enters READY. One byte more keeps the
+completion or fire and fails the run at that cursor, with the same two
+dispositions and codes. `details.stepId` names the activity. Create no
+invocation or work.
+
+Measure only what that step selects. A larger output that a later step
+ignores changes nothing. A selector that cannot be resolved, or a value
+that cannot be encoded, is still `INTEGRITY`. The guard applies the same
+limit to the start body. Without this decision the run would enter READY
+and every later attempt would fail to start.
+
+The controls return a string of two-byte characters from `capture`, for
+`verify` to select directly and after a timer. At the limit `verify` runs
+and reports the exact bytes it received. One byte above, the run fails. The
+same larger output completes when `verify` selects the workflow input.
+Each decision survives replacement, drain and replay. In an isolated copy,
+replay refuses the opposite decision with all of its rows and IDs intact.
+
+## Timer controls
 
 The [private trials](trials.py) exercise due times at the safe limit − 1,
 the limit and the limit + 1. The first two survive replacement and fire at

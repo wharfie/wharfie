@@ -270,8 +270,8 @@ The armed probe checks the original frames and receipt at zero and two
 bytes before settling the incomplete reports as started abandonments.
 Other controls vary each reported digest, terminal, exit and transcript,
 move the start clock behind a late fire, and check [overflow](OVERFLOW.md)
-on both sides of the largest representable due time. A verified capture
-survives an impossible successor. Two longer plans add a second timer,
+on both sides of the largest representable due time and the largest
+request. A verified capture survives an impossible successor. Two longer plans add a second timer,
 directly after the first fire and after `verify`. Each rejects a retained
 candidate for the first timer once the second is active, survives takeover,
 completes and drains. A lost second COMMIT needs its exact event. The

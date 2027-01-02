@@ -19,13 +19,14 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "ledger"))
 from trials import (CONTRACT, DB, ENGINE, PIN, Fixture, await_denial, check_bundle, contents, digest,
-                    directory_lock, encode, go, ids, kill, lock, paused, private, result)
+                    directory_lock, encode, go, identity, ids, kill, lock, paused, private, result)
 from holds import MAGIC, blocker, fault, instrument, reserved_by, rollback_blocker
 
 S = 1700000000000
 D = S + 2000
 PAUSE = 3000  # the optional second timer
 MAX_SAFE = 2**53 - 1
+MAX_REQUEST = 983040  # canonical {input,caller} bytes
 LIMIT = 30
 SCHEMA = "blood.m1.3"
 PAGE = 8192
@@ -53,7 +54,8 @@ def sync_parent(path):
 
 
 class Case:
-    def __init__(self, base, variant="handler", engine=ENGINE, path=None, delay=2000, extra_runtime=(), pause=None):
+    def __init__(self, base, variant="handler", engine=ENGINE, path=None, delay=2000, extra_runtime=(), pause=None,
+                 plan=None):
         self.base = base
         self.root = private(base / "root")
         self.witness = private(base / "witness")
@@ -70,7 +72,11 @@ class Case:
         steps[1]["delayMs"] = delay
         if pause is not None:
             steps.insert(pause, dict(id="pause", kind="timer", delayMs=PAUSE))
-        source = HERE.parent / "guard/fixtures/control.go" if variant in ("logs", "request") else CONTRACT / "driver/witness.go"
+        if plan is not None:
+            plan(steps)
+        control = HERE.parent / "guard/fixtures/control.go"
+        source = dict(logs=control, request=control, sized=HERE / "fixtures/sized.go").get(
+            variant, CONTRACT / "driver/witness.go")
         runtime = [HERE.parent / "ledger/lib", HERE.parent / "guard/lib", HERE / "lib", HERE / "probe",
                    *extra_runtime]
         if engine.name == "observer":
@@ -826,6 +832,83 @@ def second_overflow(c, direct, delta):
     c.call("drain", 3)
     c.call("finish")
     assert c.admit() == "true FAILED" and c.call("inspect") == f"FAILED {head} IDLE 3"
+    assert c.snapshot() == run and c.call("output") == output
+
+
+def sized_plan(direct, selected):
+    def edit(steps):
+        if direct:
+            del steps[1]
+        if not selected:
+            steps[-1]["input"] = dict(kind="workflow-input")
+    return edit
+
+
+def request_limit(c, direct, size, selected):
+    # Capture's own verified output would make a request of exactly size
+    # bytes. Verify selects that output, or only the small workflow input.
+    caller = dict(metadata={})
+    room = size - len(encode(dict(caller=caller, input="")).encode())
+    value = "x" * (room % 2) + "é" * (room // 2)
+    assert len(encode(dict(caller=caller, input=value)).encode()) == size
+    (c.witness / "size").write_text(str(room))
+    fits = size <= MAX_REQUEST or not selected
+    index, step, cause = (0, "capture", "ACTIVITY") if direct else (1, "wait", "TIMER")
+    head, now, status = index + 4, S if direct else D, "READY" if fits else "FAILED"
+    c.ready()
+    if direct:
+        assert c.call("run") == f"{status} {head}"
+    else:
+        assert c.call("run") == "WAITING 4"
+        c.call("fire", D)
+    assert c.call("inspect") == f"{status} {head} ACTIVE 2"
+    outputs = [dict(stepId="capture", stepIndex=0, value=value),
+               dict(stepId="wait", stepIndex=1, value=dict(scheduledAt=S, dueAt=D, firedAt=D))][:index + 1]
+    run, output = c.snapshot(), c.call("output")
+    assert run["outputs"] == outputs and run["events"][-1]["type"] == ("COMPLETED" if direct else "TIMER_FIRED")
+
+    # Exactly one of these two cursors is the decision. Replay has to
+    # refuse the other even with every row and ID that belongs to it.
+    app, revision, key, plan, *_ = ids(c.spec)
+    def continuation(i, name):
+        return identity("wharfie:workflow-continuation:v1", "wfc",
+                        dict(planId=plan, runId=key, stepIndex=i, stepId=name))
+    following = continuation(index + 1, "verify")
+    invocation = identity("wharfie:workflow-invocation:v1", "wfi", dict(
+        activityId="verify", continuationId=following, runId=key, stepIndex=index + 1, stepId="verify"))
+    selection = encode(value if selected else dict(path=str(c.path)))
+    entered = (following, "verify", index + 1, "READY", "RUNNING", "RUNNABLE", "ACTIVITY_RUNNABLE")
+    failed = (continuation(index, step), step, index, "FAILED", "FAILED", "COMPLETED" if direct else None,
+              cause + "_SUCCESSOR_FAILED")
+    call = (key, invocation, "verify", "verify", index + 1, following, selection, digest(selection.encode()),
+            "RUNNABLE", 0)
+    work = (key, app, revision, head, following, "ACTIVITY", invocation, None)
+    assert c.rows("SELECT continuation,step,ordinal,status,run_status,invocation_status,disposition "
+                  "FROM cursors") == [entered if fits else failed]
+    assert c.rows("SELECT * FROM invocations WHERE ordinal>0") == ([call] if fits else [])
+    assert c.rows("SELECT * FROM work") == ([work] if fits else [])
+    other = [("DELETE FROM invocations WHERE ordinal>0", ()), ("DELETE FROM work", ())] if fits else [
+        ("INSERT INTO invocations VALUES(?,?,?,?,?,?,?,?,?,?)", call),
+        ("INSERT INTO work VALUES(?,?,?,?,?,?,?,?)", work)]
+    damage(c, [("other-decision", "UPDATE cursors SET continuation=?,step=?,ordinal=?,status=?,run_status=?,"
+                "invocation_status=?,disposition=?", failed if fits else entered, *other)])
+    assert json.loads(output)["terminal"] == (None if fits else dict(type="failed", error=dict(
+        name="WorkflowError", code=f"workflow-{cause.lower()}-successor-failed",
+        message="Cannot materialize successor.", details=dict(stepId="verify"))))
+
+    assert c.call("replace", now) == "ACTIVE 3"
+    assert c.admit() == f"true {status}" and c.snapshot() == run and c.call("output") == output
+    assert c.call("work", now) == (f"ACTIVITY {head} -1" if fits else "EMPTY 0 -1")
+    if fits:
+        # The guard has its own limit at the same size. Verify must run.
+        assert c.call("run", now) == f"COMPLETED {head + 3}"
+        received = dict(bytes=len(selection.encode()), sha256=digest(selection.encode()))
+        run, output = c.snapshot(), c.call("output")
+        assert run["outputs"] == outputs + [dict(stepId="verify", stepIndex=index + 1, value=received)]
+        assert json.loads(output)["terminal"] == dict(type="completed", result=received)
+    c.call("drain", 3)
+    c.call("finish")
+    assert c.admit() == f"true {'COMPLETED' if fits else 'FAILED'}"
     assert c.snapshot() == run and c.call("output") == output
 
 
@@ -2083,9 +2166,9 @@ def withhold(c):
     assert run["events"][-1]["type"] == "ABANDONED" and run["events"][-1]["body"]["started"]
 
 
-def exercise(name, test, *args, variant="handler", engine=ENGINE, pause=None):
+def exercise(name, test, *args, variant="handler", engine=ENGINE, **options):
     with TemporaryDirectory() as root:
-        test(Case(Path(root), variant, engine, pause=pause), *args)
+        test(Case(Path(root), variant, engine, **options), *args)
     print("passed:", name)
 
 
@@ -2122,6 +2205,12 @@ if __name__ == "__main__":
         exercise(f"second timer {order}: stale first fire, takeover, completion and drain", second_timer, direct, **plan)
         for delta in (0, 1):
             exercise(f"second timer {order} due at MAX_SAFE{delta:+d}", second_overflow, direct, delta, **plan)
+    for direct in (True, False):
+        order = "an activity" if direct else "a timer"
+        for size, selected in ((MAX_REQUEST, True), (MAX_REQUEST + 1, True), (MAX_REQUEST + 1, False)):
+            use = "selected" if selected else "not selected"
+            exercise(f"{size}-byte request after {order}, {use}", request_limit, direct, size, selected,
+                     variant="sized", plan=sized_plan(direct, selected))
     exercise("drain at preparation, claim and eligibility; lost drain receipt", drain)
     exercise("no repeat permission for another prepared guard", duplicate)
     exercise("no permission on reopen with the original ticket and guard", reopened)
