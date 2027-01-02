@@ -583,9 +583,13 @@ def start(args):
         replay = bool(db["runs"])
         if replay:
             run = db["runs"][0]
-            if run["receipt"]["input"] != value:
+            if run["receipt"]["input"] != value or FAULT == "mixed-admission":
                 fail(4, "CONFLICT")
         else:
+            if FAULT == "mixed-admission":
+                # Commit the other caller's complete decision. Only the
+                # association of P's creation reply with it is wrong.
+                value = dict(path=str(root.parent / "other"))
             db["authority"] = dict(epoch=1, state="IDLE", sessionDigest=None)
             admission = dict(input=value, name=name, workflowId="check", caller=caller)
             run = dict(scope=scope,
@@ -1035,6 +1039,8 @@ def abandon(db, index):
 
 
 def perform(epoch, session, i, firing=None, poll=None):
+    # `fire-claim` is the legal order with STARTED in its own transaction.
+    starting = firing is not None and FAULT != "fire-claim"
     if FAULT == "no-guard":
         barrier("prepared", load()["runs"][0], epoch)
     duplex = FAULT in SOCKET_LAUNCH
@@ -1095,6 +1101,8 @@ def perform(epoch, session, i, firing=None, poll=None):
         fail(6, fault or "INTEGRITY")
     reuse = FAULT in ("reuse-verify-fence", "release-reused-fence")
     token = "ab"*32 if reuse and i == 2 else secrets.token_hex(32)
+    if FAULT == "short-fence":
+        token = "e" if i else "check"  # valid, and both occur in public words
     with writer() as db:
         run = owner(db, epoch)
         if firing is not None:
@@ -1119,7 +1127,7 @@ def perform(epoch, session, i, firing=None, poll=None):
         digest = sha(encode(masked))
         if duplex:
             challenge()
-        if firing is not None:
+        if starting:
             run["attempts"][-1].update(status="STARTED", startDigest=digest)
             append(db, i, "STARTED", claim, merge=True)
             cursor(db, i, "STARTED")
@@ -1200,7 +1208,9 @@ def perform(epoch, session, i, firing=None, poll=None):
 
     early = FAULT == "late-start" and i == 0
     queued = FAULT in EARLY_LAUNCH and i == 0
-    if firing is None:
+    if not starting:
+        if firing is not None:
+            barrier("fire-committed", run, epoch, poll=poll)
         if FAULT == "early-claim":
             fault = barrier("prepared", run, epoch)
             pipe.close()
@@ -1230,13 +1240,13 @@ def perform(epoch, session, i, firing=None, poll=None):
         with writer() as db:
             run = owner(db, epoch)
             run["attempts"][-1].update(status="STARTED", startDigest=digest)
-            append(db, i, "STARTED", claim)
+            append(db, i, "STARTED", claim, observe()+1000 if FAULT == "future-start" and i == 2 else None)
             cursor(db, i, "STARTED")
             if duplex and not queued:
                 challenge()
     if i == 0:
         (root / "start").write_bytes(encode(start_body))
-    if firing is not None:
+    if starting:
         barrier("fire-committed", run, epoch, poll=poll)
         owner(load(), epoch)
     if FAULT == "socket-staged":
@@ -1767,13 +1777,6 @@ def main():
             events = run["events"]
             if FAULT == "swapped-history" and len(events) >= 3:
                 events[1], events[2] = events[2], events[1]
-            if FAULT == "mixed-admission" and run["head"] == 1:
-                # P won publicly. Present the other complete, internally
-                # consistent Q decision to the independent reader instead.
-                other = dict(path=str(root.parent / "other"))
-                events[0]["body"]["input"] = other
-                run["receipt"]["input"] = other
-                run["invocations"][0]["input"] = other
             # Mutate one field in a fresh private observation of the precise
             # accepted head. Leave public commands and all stored inputs alone.
             if FAULT == "projection-drift" and run["head"] == 4:
@@ -1795,6 +1798,8 @@ def main():
     else:
         arm()
         args = sys.argv[2:]
+        if FAULT == "eager-" + args[0] and not os.path.isabs(os.getenv(setting, "")):
+            fail(2, "SETTINGS")
         if args[0] == "start":
             start(args)
         elif args[0] == "worker":

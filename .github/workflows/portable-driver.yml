@@ -12,9 +12,11 @@ permissions:
 jobs:
   witness:
     runs-on: ubuntu-26.04
-    # The full serial proof took 15m01s before artifact upload. Individual
-    # command, exercise and cleanup deadlines are enforced by the driver.
-    timeout-minutes: 25
+    # The full serial proof took 23m27s at a3086a8f, including four separate
+    # one-minute watchdogs. Hosted runs vary by several minutes. The driver
+    # enforces every command, exercise and cleanup deadline. This limit only
+    # stops a hung job, so keep it well clear of a slow but healthy one.
+    timeout-minutes: 40
     env:
       CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       GOTOOLCHAIN: local
@@ -46,6 +48,9 @@ jobs:
       - name: Check process cuts and root contention
         if: ${{ !cancelled() }}
         run: python3 -B conformance/v1/driver/test_cuts.py "$RUNNER_TEMP/handler"
+      - name: Check schedule bounds and mutant calibration
+        if: ${{ !cancelled() }}
+        run: python3 -B conformance/v1/driver/test_schedules.py "$RUNNER_TEMP/handler"
       - name: Check publication, store membership and admission locks
         if: ${{ !cancelled() }}
         run: python3 -B conformance/v1/driver/test_publication.py "$RUNNER_TEMP/handler"
