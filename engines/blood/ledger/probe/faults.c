@@ -2,6 +2,7 @@
 // probe links this file. Report only syscall/SQLite outcomes over a private fd.
 #define _GNU_SOURCE
 #include "sqlite3.h"
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -130,6 +131,41 @@ int __wrap_wf_dir_open(int dir, const char *path, size_t n, int flags, int mode,
     int fd = __real_wf_dir_open(dir, path, n, flags, mode, resolve);
     if (fd >= 0 && (flags & O_TMPFILE) == O_TMPFILE && fault("journal-temp")) pause_at('T');
     return fd;
+}
+
+// A commit and the next writer's link can put one name in a stream twice.
+// Repeat the actual entry; every lookup of it still reaches the kernel.
+const char *__real_wf_dir_next(DIR *, int *);
+const char *__wrap_wf_dir_next(DIR *stream, int *error) {
+    static const char journal[] = "blood.sqlite3-journal";
+    static int again, seen;
+    if (again) {
+        again = 0;
+        *error = 0;
+        return journal;
+    }
+    const char *name = __real_wf_dir_next(stream, error);
+    if (fault("repeat") && name && !strcmp(name, journal)) {
+        again = 1;
+        if (!seen++) report('D');
+    }
+    return name;
+}
+
+// Stop after the raw scope check has returned the directory lock, before
+// SQLite resolves the path. Or fail there with every name still intact.
+sqlite3 *__real_wf_db_open(const char *, size_t, int, int *);
+sqlite3 *__wrap_wf_db_open(const char *path, size_t n, int flags, int *rc) {
+    static int seen;
+    if (strcmp(path, ":memory:") && !seen && (fault("open-path") || fault("open-error"))) {
+        seen = 1;
+        pause_at('M');
+        if (fault("open-error")) {
+            *rc = SQLITE_CANTOPEN;
+            return NULL;
+        }
+    }
+    return __real_wf_db_open(path, n, flags, rc);
 }
 
 int __real_wf_dir_link(int, const char *, size_t, int, const char *, int);

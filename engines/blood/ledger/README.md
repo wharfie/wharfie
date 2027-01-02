@@ -44,7 +44,10 @@ One start uses:
    and selected input. A failed mapping cannot initialize a root.
 3. In a short helper scope, `p = ledger.initialize(root, app, item)?`,
    `defer { ledger.unlock(p) }`, `ledger.publish(p, app)?`. Return from the
-   helper before taking a snapshot or waiting for admission.
+   helper before taking a snapshot or waiting for admission. On an existing
+   store `initialize` returns the root lock and repeats the committed
+   identity check, including a rollback journal; `p.fresh` is false and
+   `publish` does nothing.
 4. `store = ledger.open(root, app, true)?`; immediately
    `defer { ledger.close(store) }`. Capture `prior = ledger.observe(store, app)?`
    before the writer lock. `decision = ledger.begin_admission(store, app, item, prior)?`
@@ -89,7 +92,9 @@ and external driver are test inputs only.
   link count from an otherwise valid journal, look up that name again.
   Only `ENOENT` confirms absence. Check a replacement independently. Four
   consecutive zero-link observations give `IO`. The main DB always needs
-  exactly one link.
+  exactly one link. A commit followed by the next writer can also put the
+  journal name in one directory stream twice. Look up every repeat; more
+  than four give `IO`.
 - [Schema](lib/schema.blood) creates the complete empty database in memory.
   On first use, set the `O_TMPFILE` inode to 0600 with `fchmod`, verify
   owner, type, mode and zero links, write the image and sync it. Recheck
@@ -115,6 +120,10 @@ and external driver are test inputs only.
   pager recovery if a writer dies before a later snapshot. `observe`,
   `inspect` and `ready` require `Os` and `Sql`. Set and verify
   `PRAGMA query_only=ON` for logical readers.
+  SQLite resolves the path after the directory lock is returned. With
+  `NOFOLLOW` it refuses a symlink in any element, but reports `CANTOPEN`
+  for a link, a missing name and a storage failure alike. Look up the root
+  and members again: a changed binding gives `WRONG_STORE`, otherwise `IO`.
   If the raw scan sees a journal, release the directory lock and borrow
   a read-only SQLite VFS handle for the committed identity check below.
   Close it before mapping or opening the recovery-capable connection.
@@ -297,6 +306,9 @@ For this single-database, FULL synchronous, DELETE-mode format:
   from the journal retains its physical identity. An incompatible image
   gives `WRONG_STORE` with the hot directory intact. Only SQLite performs
   rollback. The locked SQL snapshot still checks the full history.
+
+[JOURNAL.md](JOURNAL.md) lists each journal state, the decision taken and
+the damage that cannot be told apart from stale bytes.
 
 The [fault tests](holds.py) stop a growth commit and check shortened
 rollback lengths with and without a logged page one. They also check

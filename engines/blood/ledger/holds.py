@@ -45,7 +45,7 @@ def instrument(base):
                 path.write_bytes(archive.extractfile(objects[arg]).read())
                 args[i] = str(path)
     wraps = ("main", "wf_db_shared", "wf_db_read", "wf_dir_wait", "wf_dir_claim",
-             "wf_dir_open", "wf_dir_link", "wf_dir_stat", "pread", "wf_db_prepare", "sqlite3_step",
+             "wf_dir_open", "wf_dir_link", "wf_dir_stat", "wf_dir_next", "wf_db_open", "pread", "wf_db_prepare", "sqlite3_step",
              "clock_gettime", "sqlite3_bind_int64")
     subprocess.run([llvm / "ld.lld", *args, obj, *("--wrap=" + fn for fn in wraps), "-o", control], check=True)
     assert control.read_bytes() != ENGINE.read_bytes()
@@ -352,6 +352,60 @@ def at_initialization(f, instrumented):
         assert contents(root) == image
         # fault() rejects the extra 'O' if the probe reaches ledger.open.
     print("Binding changed after preflight: initialization refused before open; hot directory intact")
+
+
+def repeated_journal(f):
+    root = private(f.base / "repeated-journal")
+    f.start(root, f.p)
+    with blocker(root, dirty=True) as owner:
+        image = contents(root)
+        assert DB + "-journal" in image
+        for mode, kw in (("inspect", {}), ("start", dict(raw="{"))):
+            with fault(f, root, "repeat", mode, **kw) as (p, expect):
+                expect(b"D")
+                out = finish(p, mode, "MAPPER" if kw else None)
+                if not kw:
+                    f.receipt(out)
+            assert contents(root) == image and reserved_by(root) == owner.pid
+        rollback_blocker(root, owner)
+    print("Journal name returned twice by one enumeration beside a live writer: reader and preflight proceed")
+
+
+def open_path(f, change, hot):
+    root = private(f.base / f"open-{change}-{hot}")
+    f.start(root, f.p)
+    prior = (root / DB).read_bytes()
+    if hot:
+        # preflight borrows a read-only VFS handle before the mapper runs.
+        interrupted(f, root, "rewrite")
+        assert journal_pages(root, prior)
+    image = contents(root)
+    aside = f.base / (root.name + "-aside")
+    kw = dict(raw="{") if hot else {}
+    kind = "open-error" if change == "storage" else "open-path"
+    with fault(f, root, kind, "start" if hot else "inspect", **kw) as (p, expect):
+        expect(b"M")
+        directory_lock(root, held=False)
+        if change in ("missing", "link"):
+            (root / DB).rename(aside)
+            if change == "link":
+                (root / DB).symlink_to(aside)
+        elif change == "ancestor":
+            root.rename(aside)
+            root.symlink_to(aside)
+        go(p)
+        finish(p, change, "IO" if change == "storage" else "WRONG_STORE")
+    if change == "link":
+        (root / DB).unlink()
+    if change == "ancestor":
+        root.unlink()
+        aside.rename(root)
+    elif change != "storage":
+        aside.rename(root / DB)
+    assert contents(root) == image
+    f.receipt(f.call(root, "inspect"))
+    assert (root / DB).read_bytes() == prior
+    print(f"{change} between the raw check and SQLite open, hot={hot}: exact refusal, store unchanged")
 
 
 def header_edges(f, instrumented, kind):
@@ -1426,7 +1480,9 @@ def main(base):
     cases += [(header_edges, normal, wrapped, kind) for kind in ("foreign", "first", "next", "super")]
     cases += [(at_initialization, normal, wrapped), (spill_suffix, normal, wrapped),
               (journal_deadline, normal, wrapped), (second_growth, normal),
-              (smaller_original, normal, wrapped), (foreign_tail, wrapped)]
+              (smaller_original, normal, wrapped), (foreign_tail, wrapped), (repeated_journal, wrapped)]
+    cases += [(open_path, wrapped, change, hot) for change in ("missing", "link", "ancestor", "storage")
+              for hot in (False, True)]
     failed = []
     for trial, fixture, *args in cases:
         label = f"{trial.__name__} {[a for a in args if not isinstance(a, Fixture)]}"
