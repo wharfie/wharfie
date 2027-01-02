@@ -5,6 +5,7 @@ namespace guard
 
 pub extern service Os {
     fn open(dir: i32, path: [u8], flags: i32, mode: u32) -> i32 = "wf_guard_open"
+    fn entry(dir: i32, path: [u8], flags: i32) -> i32 = "wf_guard_entry"
     fn mkdir(dir: i32, path: [u8], mode: u32) -> i32 = "wf_guard_mkdir"
     fn rename(dir: i32, src: [u8], dst: [u8], flags: u32) -> i32 = "wf_guard_rename"
     fn unlink(dir: i32, path: [u8], flags: i32) -> i32 = "wf_guard_unlink"
@@ -59,6 +60,8 @@ priv const DIRECTORY: i32 = 0xb0000 // RDONLY | DIRECTORY | NOFOLLOW | CLOEXEC
 priv const REFERENCE: i32 = 0x2a0000 // PATH | NOFOLLOW | CLOEXEC
 priv const ENTRY: i32 = 0x2b0000 // PATH | DIRECTORY | NOFOLLOW | CLOEXEC
 priv const NOREPLACE: u32 = 1
+priv const LEVELS: u64 = 32 // counting scratch itself
+priv const ENTRIES: u64 = 4096 // in the whole tree
 priv const PEEK: i32 = 16777221 // WNOWAIT | WNOHANG | WEXITED
 priv const ADD_SEALS: i32 = 1033
 priv const GET_SEALS: i32 = 1034
@@ -177,11 +180,20 @@ priv fn scratch_matches(dir: i32, scratch: i32) -> bool needs { Os, stage.Files 
 priv fn fresh(dir: i32, scratch: i32, end: i64) -> bool needs { Os, stage.Files } {
     // A zero removal budget makes the first non-dot entry a refusal.
     let budget: u64 = 0
-    scratch_matches(dir, scratch) && empty(scratch, 1, mut budget, end) && before(end)
+    scratch_matches(dir, scratch) && walk(scratch, 1, mut budget, end, false) && before(end)
 }
 
 priv fn scratch_gone(dir: i32, scratch: i32) -> bool needs { Os, stage.Files } {
     unlinked(scratch) && absent(dir, "scratch")
+}
+
+// Nothing goes before the whole tree qualifies: entry count, depth, mounts,
+// directory owners and time. The second pass trusts none of that and checks
+// again as it removes. Both share one deadline.
+priv fn empty(scratch: i32, budget: u64, end: i64) -> bool needs { Os, stage.Files } {
+    let seen = budget
+    let left = budget
+    walk(scratch, LEVELS, mut seen, end, false) && walk(scratch, LEVELS, mut left, end, true)
 }
 
 // Never rmdir the published name. Atomically take whatever occupies it
@@ -192,9 +204,8 @@ priv fn remove_scratch(dir: i32, scratch: i32, budget: u64, end: i64) -> bool ne
     let hidden = "$name\u{0}"
     if !scratch_matches(dir, scratch) || !before(end) ||
         Os.rename(dir, "scratch\u{0}", hidden, NOREPLACE) != 0 { return false }
-    let left = budget
     if !directory_matches(dir, name, scratch) || !absent(dir, "scratch") ||
-        !empty(scratch, 32, mut left, end) || !directory_matches(dir, name, scratch) ||
+        !empty(scratch, budget, end) || !directory_matches(dir, name, scratch) ||
         !absent(dir, "scratch") || !before(end) || Os.unlink(dir, hidden, 512) != 0 {
         let _ = Os.rename(dir, hidden, "scratch\u{0}", NOREPLACE)
         return false
@@ -212,10 +223,11 @@ priv fn enterable(dir: i32, pin: i32) -> bool needs { Os, stage.Files } {
     (info.mode & 448) == 448 || Os.chmod_pin(pin, (info.mode & 4095) | 448) == 0
 }
 
-// Only allow removals after observed group exit. Never follow an
-// application-created link. Bound even a deep tree. A name is any bytes:
-// pass it back exactly as read, never through text.
-priv fn empty(dir: i32, depth: u64, mut left: u64, end: i64) -> bool needs { Os, stage.Files } {
+// Check every entry, or remove it. Only allow removals after observed group
+// exit. Never follow an application-created link or enter another mount.
+// Bound even a deep tree. A name is any bytes: pass it back exactly as read,
+// never through text.
+priv fn walk(dir: i32, depth: u64, mut left: u64, end: i64, remove: bool) -> bool needs { Os, stage.Files } {
     if depth == 0 || !before(end) { return false }
     let fd = Os.open(dir, ".\u{0}", DIRECTORY, 0)
     if fd < 0 { return false }
@@ -231,12 +243,16 @@ priv fn empty(dir: i32, depth: u64, mut left: u64, end: i64) -> bool needs { Os,
         if equals(path, ".\u{0}") || equals(path, "..\u{0}") { continue }
         if left == 0 || !before(end) { return false }
         left -= 1
-        let removed = Os.unlink(dir, path, 0)
-        if removed == 0 { continue }
-        if removed != -21 { return false } // EISDIR
-        let child = Os.open(dir, path, ENTRY, 0)
-        let ok = enterable(dir, child) && empty(child, depth - 1, mut left, end)
+        if remove {
+            let removed = Os.unlink(dir, path, 0)
+            if removed == 0 { continue }
+            if removed != -21 { return false } // EISDIR
+        }
+        let child = Os.entry(dir, path, ENTRY)
+        // ENOTDIR also rules out a mount on a file, which is EXDEV.
+        if !remove && child == -20 { continue }
+        let ok = enterable(dir, child) && walk(child, depth - 1, mut left, end, remove)
         close(child)
-        if !ok || Os.unlink(dir, path, 512) != 0 { return false }
+        if !ok || (remove && Os.unlink(dir, path, 512) != 0) { return false }
     }
 }

@@ -4,6 +4,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/openat2.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -11,6 +12,7 @@
 #include <sys/prctl.h>
 #include <sys/random.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
 #include <time.h>
@@ -23,6 +25,15 @@ static int cstr(const char *s, size_t n) {
 int wf_guard_open(int dir, const char *s, size_t n, int flags, unsigned mode) {
     if (!cstr(s, n)) return -EINVAL;
     int fd = openat(dir, s, flags, mode);
+    return fd < 0 ? -errno : fd;
+}
+
+// The kernel refuses any mount on the name, including a bind mount of the
+// same filesystem, where st_dev cannot tell. No fallback without openat2.
+int wf_guard_entry(int dir, const char *s, size_t n, int flags) {
+    if (!cstr(s, n)) return -EINVAL;
+    const struct open_how how = {.flags = flags, .resolve = RESOLVE_NO_XDEV};
+    int fd = syscall(SYS_openat2, dir, s, &how, sizeof(how));
     return fd < 0 ? -errno : fd;
 }
 

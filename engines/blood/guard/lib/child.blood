@@ -152,7 +152,7 @@ priv fn supervise(options: Launch, input: i32, writer: i32, reader: i32,
     // A pre-exec refusal can mean the child found unexpected contents.
     // Preserve those contents even if the path and mode still match. The
     // status cannot tell: an application can also exit 121.
-    let left: u64 = if Os.seek(IMAGE, 0, 1) == ENTERED { 4096 } else { 0 }
+    let left: u64 = if Os.seek(IMAGE, 0, 1) == ENTERED { ENTRIES } else { 0 }
     close(IMAGE)
     let cleaned = r.timely && linked(SPOOL, options.name, DIR, FRAMES) &&
         remove_scratch(DIR, SCRATCH, left, stop) && before(stop)
