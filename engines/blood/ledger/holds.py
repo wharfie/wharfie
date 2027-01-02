@@ -46,7 +46,7 @@ def instrument(base):
                 args[i] = str(path)
     wraps = ("main", "wf_db_shared", "wf_db_read", "wf_dir_wait", "wf_dir_claim",
              "wf_dir_open", "wf_dir_link", "wf_dir_stat", "wf_dir_next", "wf_db_open", "pread", "wf_db_prepare", "sqlite3_step",
-             "clock_gettime", "sqlite3_bind_int64")
+             "clock_gettime", "sqlite3_bind_int64", "wf_db_reserved")
     subprocess.run([llvm / "ld.lld", *args, obj, *("--wrap=" + fn for fn in wraps), "-o", control], check=True)
     assert control.read_bytes() != ENGINE.read_bytes()
     print("Test-only wrapped link SHA-256:", digest(control.read_bytes()))
@@ -354,21 +354,48 @@ def at_initialization(f, instrumented):
     print("Binding changed after preflight: initialization refused before open; hot directory intact")
 
 
+def initialize_proof(f, instrumented):
+    root = private(f.base / "initialize-proof")
+    f.start(root, f.p)
+    prior = (root / DB).read_bytes()
+    interrupted(instrumented, root, "rewrite")
+    assert journal_pages(root, prior)
+    image = contents(root)
+    with fault(instrumented, root, "initialize-proof", "start", path=f.p) as (p, expect):
+        expect(b"M")
+        directory_lock(root, held=False)
+        assert contents(root) == image
+        go(p)
+        f.receipt(finish(p, "initialize"), True)
+    assert set(contents(root)) == {DB} and (root / DB).read_bytes() == prior
+    print("Valid hot store during initialize: root lock free at its SQLite open, then exact recovery and replay")
+
+
 def repeated_journal(f):
     root = private(f.base / "repeated-journal")
     f.start(root, f.p)
     with blocker(root, dirty=True) as owner:
         image = contents(root)
         assert DB + "-journal" in image
-        for mode, kw in (("inspect", {}), ("start", dict(raw="{"))):
-            with fault(f, root, "repeat", mode, **kw) as (p, expect):
-                expect(b"D")
-                out = finish(p, mode, "MAPPER" if kw else None)
-                if not kw:
-                    f.receipt(out)
-            assert contents(root) == image and reserved_by(root) == owner.pid
+        for kind in ("repeat", "repeat-more"):
+            for mode, kw in (("inspect", {}), ("start", dict(raw="{"))):
+                with fault(f, root, kind, mode, **kw) as (p, expect):
+                    expect(b"D")
+                    out = finish(p, mode, "IO" if kind == "repeat-more" else "MAPPER" if kw else None)
+                    if kind == "repeat" and not kw:
+                        f.receipt(out)
+                assert contents(root) == image and reserved_by(root) == owner.pid
+        with fault(f, root, "repeat-changed", "inspect") as (p, expect):
+            expect(b"DC")
+            (root / (DB + "-journal")).chmod(0o644)
+            go(p)
+            # fault() rejects an 'N': no later check may find this instead.
+            finish(p, "repeat-changed", "WRONG_STORE")
+        (root / (DB + "-journal")).chmod(0o600)
+        assert contents(root) == image and reserved_by(root) == owner.pid
         rollback_blocker(root, owner)
-    print("Journal name returned twice by one enumeration beside a live writer: reader and preflight proceed")
+    print("Journal name repeated in one enumeration beside a live writer: twice proceeds, five times gives IO; "
+          "a repeat that is no longer private gives WRONG_STORE")
 
 
 def open_path(f, change, hot):
@@ -394,6 +421,8 @@ def open_path(f, change, hot):
             root.rename(aside)
             root.symlink_to(aside)
         go(p)
+        if change != "storage":
+            expect(b"C")
         finish(p, change, "IO" if change == "storage" else "WRONG_STORE")
     if change == "link":
         (root / DB).unlink()
@@ -438,8 +467,15 @@ def header_edges(f, instrumented, kind):
                 variants = {"bit": raw[:at] + b"\xd8" + raw[at + 1:],
                             "zero": raw[:at] + bytes(8) + raw[at + 8:],
                             "damaged": raw[:at] + b"badmagic" + raw[at + 8:],
-                            "cold-looking": raw[:at] + bytes(12) + raw[at + 12:]}
+                            "cold-looking": raw[:at] + bytes(12) + raw[at + 12:],
+                            # Magic and original size gone: sector and page sizes remain.
+                            "geometry": raw[:at] + bytes(8) + raw[at + 8:at + 16] + bytes(4) + raw[at + 20:],
+                            # One wrong magic byte and no size fields at all.
+                            "magic": raw[:at] + b"\xd8" + raw[at + 1:at + 16] + bytes(12) + raw[at + 28:]}
                 variants.update({f"short-{length}": raw[:at + length] for length in (1, 7, 8, 16, 27)})
+                # No magic, cut after the sector size or inside the page size.
+                variants.update({f"sizes-{length}": raw[:at] + b"badmagic" + raw[at + 8:at + length]
+                                 for length in (24, 27)})
             else:
                 assert prior == clean and len(segments) == 1 and set(segments[0]) == {1, 3}
                 missing = f.base / "absent-super-journal"
@@ -475,6 +511,86 @@ def header_edges(f, instrumented, kind):
     print(f"{kind} header: warm refusal; {len(variants)} variants refused read-only before mapping and recovery")
 
 
+def longer_main(f):
+    root = private(f.base / "longer-main")
+    f.start(root, f.p)
+    prior = (root / DB).read_bytes()
+    with paused(f, root, "commit-write", "enter-commit", name="next", epoch=2) as p:
+        kill(p)
+    cold = (root / (DB + "-journal")).read_bytes()
+    assert cold[:12] == bytes(12) and (root / DB).read_bytes() == prior
+    for label, data in (("cold", cold), ("empty", b"")):
+        copy = shutil.copytree(root, f.base / ("longer-main-" + label))
+        (copy / (DB + "-journal")).write_bytes(data)
+        with (copy / DB).open("ab") as main:
+            main.write(bytes(4096))
+        refused_journal(f, copy)
+    f.receipt(f.call(root, "inspect"))
+    assert (root / DB).read_bytes() == prior
+    print("Main file longer than its committed page count beside a cold or empty journal: refused unchanged")
+
+
+def interrupted_header(f, instrumented, kind):
+    # Both committed identities match here. Only the main pages, already
+    # different from their before-images, contradict twelve zeroed bytes.
+    root = private(f.base / ("interrupted-" + kind))
+    f.start(root, f.p)
+    prior = (root / DB).read_bytes()
+    interrupted(instrumented, root, "rewrite-more" if kind == "first" else "rewrite-spill")
+    segments = journal_pages(root, prior)
+    journal = root / (DB + "-journal")
+    raw = journal.read_bytes()
+    at = 0
+    if kind == "next":
+        assert segments[0] == [3] and 1 in segments[1]
+        sector = int.from_bytes(raw[20:24], "big")
+        at = (sector + 4104 + sector - 1) // sector * sector
+    assert raw[at:at + 8] == MAGIC
+    journal.write_bytes(raw[:at] + bytes(12) + raw[at + 12:])
+    # SQLite ignores the first damaged header, or stops at the next one and
+    # deletes the journal. Neither copy returns to the committed image.
+    copy = shutil.copytree(root, f.base / (root.name + "-witness"))
+    with closing(sqlite3.connect(copy / DB)) as db:
+        state = "FROZEN" if kind == "first" else "IDLE"
+        assert db.execute("SELECT state FROM authority").fetchone() == (state,)
+    assert (copy / DB).read_bytes() != prior
+    assert (copy / (DB + "-journal")).exists() == (kind == "first")
+    refused_journal(f, root)
+    journal.write_bytes(raw)
+    f.receipt(f.call(root, "inspect"))
+    assert set(contents(root)) == {DB} and (root / DB).read_bytes() == prior
+    print(f"Zeroed {kind} synced header over a written main file: refused; intact journal restored exact prior DB")
+
+
+def later_header(f, instrumented):
+    root = private(f.base / "later-header")
+    f.start(root, f.p)
+    prior = (root / DB).read_bytes()
+    interrupted(instrumented, root, "rewrite-back")
+    assert journal_pages(root, prior) == [[2], [3], [1]]
+    physical = (root / DB).read_bytes()
+    # The first segment cannot contradict main: its page was written back.
+    assert physical[4096:8192] == prior[4096:8192] and physical[8192:12288] != prior[8192:12288]
+    journal = root / (DB + "-journal")
+    raw = journal.read_bytes()
+    sector = int.from_bytes(raw[20:24], "big")
+    second = (sector + 4104 + sector - 1) // sector * sector
+    assert raw[second:second + 8] == MAGIC
+    for label, at, damage in (("first", 0, bytes(12)), ("second", second, b"x" * 28)):
+        journal.write_bytes(raw[:at] + damage + raw[at + len(damage):])
+        # SQLite ignores the whole file, or stops early and deletes it.
+        copy = shutil.copytree(root, f.base / ("later-header-" + label))
+        with closing(sqlite3.connect(copy / DB)) as db:
+            assert db.execute("SELECT state FROM authority").fetchone() == ("FROZEN",)
+        assert (copy / (DB + "-journal")).exists() == (label == "first")
+        refused_journal(f, root)
+    journal.write_bytes(raw)
+    f.receipt(f.call(root, "inspect"))
+    assert set(contents(root)) == {DB} and (root / DB).read_bytes() == prior
+    print("Damaged first or second header above a page restored in main: a later synced header refused both; "
+          "intact journal restored exact prior DB")
+
+
 def spill_suffix(f, instrumented):
     root = private(f.base / "spill-suffix")
     f.start(root, f.p)
@@ -499,17 +615,81 @@ def journal_deadline(f, instrumented):
     interrupted(instrumented, root, "rewrite-more")
     assert journal_pages(root, prior)
     image = contents(root)
-    with fault(instrumented, root, "journal-deadline", "start", raw="{") as (p, expect):
-        expect(b"H")
-        directory_lock(root, held=False)
-        assert lock_owner(root, 0x40000002, 510) == (fcntl.F_RDLCK, p.pid)
-        time.sleep(1.6)
-        go(p)
-        finish(p, "journal-deadline", "IO")
-        assert contents(root) == image
+    for kind in ("journal-deadline", "journal-retry"):
+        with fault(instrumented, root, kind, "start", raw="{") as (p, expect):
+            expect(b"H")
+            directory_lock(root, held=False)
+            assert lock_owner(root, 0x40000002, 510) == (fcntl.F_RDLCK, p.pid)
+            time.sleep(1.6)
+            go(p)
+            finish(p, kind, "IO")
+            assert contents(root) == image
     f.receipt(f.call(root, "inspect"))
     assert (root / DB).read_bytes() == prior
-    print("Expired under SHARED during journal proof: IO before mapping, clean reopen recovered exactly")
+    print("Expired under SHARED during a completed or interrupted journal read: IO before any other step or "
+          "mapping, clean reopen recovered exactly")
+
+
+def reused_record(f):
+    root = private(f.base / "reused-record")
+    f.start(root, f.p)
+    assert f.call(root, "acquire") == b"acquired 2\n"
+    with paused(f, root, "commit-write", "enter-commit", name="next", epoch=2) as p:
+        kill(p)
+    journal = root / (DB + "-journal")
+    stale = journal.read_bytes()
+    sector = int.from_bytes(stale[20:24], "big")
+    assert stale[:12] == bytes(12) and int.from_bytes(stale[sector:sector + 4], "big") > 2
+    with fault(f, root, "reuse-record", "inspect") as (p, expect):
+        expect(b"C")
+        directory_lock(root, held=False)
+        # Stand in for the next writer between its first two record writes:
+        # a new header seed and page number over the old data and checksum.
+        with journal.open("r+b") as raw:
+            raw.seek(12)
+            raw.write(bytes([stale[12] ^ 1]))
+            raw.seek(sector)
+            raw.write((1).to_bytes(4, "big"))
+        image = contents(root)
+        go(p)
+        f.receipt(finish(p, "reused record"), state="ACTIVE", epoch=2)
+        assert contents(root) == image
+    print("Cold journal reused during its record check: fresh proof, committed view, no refusal")
+
+
+def reused_trailer(f):
+    root = private(f.base / "reused-trailer")
+    f.start(root, f.p)
+    assert f.call(root, "acquire") == b"acquired 2\n"
+    with paused(f, root, "commit-write", "enter-commit", name="next", epoch=2) as p:
+        kill(p)
+    journal = root / (DB + "-journal")
+    stale = journal.read_bytes()
+    assert stale[:12] == bytes(12)
+    with fault(f, root, "reuse-trailer", "inspect") as (p, expect):
+        expect(b"E")
+        # A real writer reserves and reuses this inode after the check. Page
+        # data at its moving end can hold the magic of a super-journal.
+        with blocker(root, dirty=True) as owner:
+            assert reserved_by(root) == owner.pid and journal.read_bytes()[12:16] != stale[12:16]
+            end = journal.stat().st_size
+            assert end == len(stale)
+            with journal.open("r+b") as raw:
+                raw.seek(end - 8)
+                raw.write(MAGIC)
+            image = contents(root)
+            go(p)
+            f.receipt(finish(p, "reused trailer"), state="ACTIVE", epoch=2)
+            # Entry now sees the reservation first. Never read that end.
+            f.receipt(f.call(root, "inspect"), state="ACTIVE", epoch=2)
+            f.call(root, "start", raw="{", error="MAPPER")
+            assert contents(root) == image and reserved_by(root) == owner.pid
+            with journal.open("r+b") as raw:
+                raw.seek(end - 8)
+                raw.write(stale[-8:])
+            rollback_blocker(root, owner)
+    f.receipt(f.call(root, "inspect"), state="ACTIVE", epoch=2)
+    print("Writer reserved after the check, journal magic at its moving end: fresh proof, then the body is left alone")
 
 
 def reuse_journal(f, instrumented, mode):
@@ -1481,9 +1661,12 @@ def main(base):
     cases += [(before_mapping, normal, wrapped, mode) for mode in ("malformed", "valid", "inspect")]
     cases += [(reuse_journal, normal, wrapped, mode) for mode in ("inspect", "release", "short")]
     cases += [(header_edges, normal, wrapped, kind) for kind in ("foreign", "first", "next", "super")]
-    cases += [(at_initialization, normal, wrapped), (spill_suffix, normal, wrapped),
+    cases += [(interrupted_header, normal, wrapped, kind) for kind in ("first", "next")]
+    cases += [(at_initialization, normal, wrapped), (initialize_proof, normal, wrapped),
+              (later_header, normal, wrapped), (spill_suffix, normal, wrapped),
               (journal_deadline, normal, wrapped), (second_growth, normal),
-              (smaller_original, normal, wrapped), (foreign_tail, wrapped), (repeated_journal, wrapped)]
+              (smaller_original, normal, wrapped), (foreign_tail, wrapped), (repeated_journal, wrapped),
+              (reused_record, wrapped), (reused_trailer, wrapped), (longer_main, normal)]
     cases += [(open_path, wrapped, change, hot) for change in ("missing", "link", "ancestor", "storage")
               for hot in (False, True)]
     failed = []

@@ -263,9 +263,10 @@ and last writer version. Check that the final byte of the base image exists.
 No header is rewritten. The normal locked snapshot validates the entire
 history. An unprovable partial marker or a binding mismatch gives
 `WRONG_STORE`. Once both identity pages match, a missing base tail gives
-`INTEGRITY`. The transient 25/21 growth window still has its entire base.
-Short positive `pread` results advance the buffer and file offsets together.
-Retry `EINTR`. Only EOF proves a short prefix or a missing base tail.
+`INTEGRITY` without a journal and `WRONG_STORE` beside one. The transient
+25/21 growth window still has its entire base. Short positive `pread`
+results advance the buffer and file offsets together. Retry `EINTR`.
+Only EOF proves a short prefix or a missing base tail.
 Storage errors on open, stat or `pread` give `IO`. SQLite `CORRUPT` (11)
 and `NOTADB` (26) give `INTEGRITY` at prepare as well as step.
 
@@ -299,13 +300,19 @@ For this single-database, FULL synchronous, DELETE-mode format:
   A second record immediately past a segment's declared end with a valid
   checksum for that segment makes the count ambiguous, even for zero.
   Stop when a later aligned sector has no synced header. Old bytes can
-  survive there when a writer reuses a journal left by a previous death.
-  No database or journal bytes are changed during this check.
+  survive there when a writer reuses a journal left by a previous death,
+  but never another synced header.
+- Under an unsynced header, every complete record must still equal its page
+  in the main file. Otherwise a synced header was damaged after SQLite wrote
+  that page. If another writer starts reusing the file during this check,
+  repeat both proofs.
 - Require every logged page 1 and 2 to match the same identity as the
   physical pages, with the same mutable header exceptions. A page absent
   from the journal retains its physical identity. An incompatible image
   gives `WRONG_STORE` with the hot directory intact. Only SQLite performs
   rollback. The locked SQL snapshot still checks the full history.
+
+No database or journal bytes are changed during these checks.
 
 [JOURNAL.md](JOURNAL.md) lists each journal state, the decision taken and
 the damage that cannot be told apart from stale bytes.

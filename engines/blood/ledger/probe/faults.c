@@ -46,7 +46,7 @@ static int before_delete(const char *path) {
 int __real_main(int, char **, char **);
 int __wrap_main(int argc, char **argv, char **envp) {
     if (!fault("rewrite") && !fault("rewrite-spill") && !fault("rewrite-more") &&
-        !fault("spill-only"))
+        !fault("rewrite-back") && !fault("spill-only"))
         return __real_main(argc, argv, envp);
     char *path = sqlite3_mprintf("%s/blood.sqlite3", getenv("WHARFIE_DATA_ROOT"));
     sqlite3 *db = NULL;
@@ -54,7 +54,15 @@ int __wrap_main(int argc, char **argv, char **envp) {
     if (!path || !v || !v->xSetSystemCall ||
         sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, NULL) ||
         sqlite3_exec(db, "PRAGMA synchronous=FULL; BEGIN IMMEDIATE", NULL, NULL, NULL)) _exit(73);
+    if (fault("rewrite-back")) {
+        // Spill the binding page, then restore its exact bytes in the next
+        // spill. Three synced headers; only the first record equals main.
+        if (sqlite3_exec(db, "UPDATE binding SET schema_id='blood.m1.3'", NULL, NULL, NULL) ||
+            sqlite3_db_cacheflush(db) ||
+            sqlite3_exec(db, "UPDATE binding SET schema_id='blood.m1.2'", NULL, NULL, NULL)) _exit(74);
+    }
     if (!fault("rewrite") && sqlite3_exec(db, "UPDATE authority SET state='FROZEN'", NULL, NULL, NULL)) _exit(74);
+    if (fault("rewrite-back") && sqlite3_db_cacheflush(db)) _exit(74);
     if (fault("rewrite-spill") || fault("spill-only")) {
         const char *sql = fault("spill-only") ? "UPDATE binding SET schema_id='pending'"
                                              : "UPDATE binding SET schema_id='blood.m1.2'";
@@ -71,12 +79,13 @@ int __wrap_main(int argc, char **argv, char **envp) {
 
 // Start takes independent storage slots for preflight, initialize, open.
 // Let the driver change the store after mapping and detect a late refusal.
+static int scopes;
 uint64_t __real_wf_dir_claim(void);
 uint64_t __wrap_wf_dir_claim(void) {
-    static int scopes;
     uint64_t key = __real_wf_dir_claim();
+    if (key) scopes++;
     if (key && fault("initialize")) {
-        if (++scopes == 2) pause_at('I');
+        if (scopes == 2) pause_at('I');
         if (scopes > 2) report('O');
     }
     return key;
@@ -92,6 +101,12 @@ int __wrap_wf_db_shared(sqlite3_file *f) {
     if (resumed) report('S');
     if (rc == SQLITE_BUSY) denial = 'S';
     return rc;
+}
+
+int __real_wf_db_reserved(sqlite3_file *, int *);
+int __wrap_wf_db_reserved(sqlite3_file *f, int *held) {
+    if (fault("journal-deadline") && resumed) report('R'); // the expired read returned success
+    return __real_wf_db_reserved(f, held);
 }
 
 int __real_wf_db_read(sqlite3_file *, void *, size_t, int64_t);
@@ -132,15 +147,20 @@ int __wrap_wf_dir_open(int dir, const char *path, size_t n, int flags, int mode,
 const char *__real_wf_dir_next(DIR *, int *);
 const char *__wrap_wf_dir_next(DIR *stream, int *error) {
     static const char journal[] = "blood.sqlite3-journal";
-    static int again, seen;
+    static int again, seen, changed;
+    if (changed) report('N'); // the lookup of the repeat must already refuse
     if (again) {
-        again = 0;
+        again--;
         *error = 0;
+        if (fault("repeat-changed")) {
+            pause_at('C');
+            changed = 1;
+        }
         return journal;
     }
     const char *name = __real_wf_dir_next(stream, error);
-    if (fault("repeat") && name && !strcmp(name, journal)) {
-        again = 1;
+    if ((fault("repeat") || fault("repeat-more") || fault("repeat-changed")) && name && !strcmp(name, journal)) {
+        again = fault("repeat-more") ? 4 : 1; // that kind gives five in all
         if (!seen++) report('D');
     }
     return name;
@@ -148,15 +168,22 @@ const char *__wrap_wf_dir_next(DIR *stream, int *error) {
 
 // Stop after the raw scope check has returned the directory lock, before
 // SQLite resolves the path. Or fail there with every name still intact.
+// Report whether SQLite itself refused the name: a later check would too.
 sqlite3 *__real_wf_db_open(const char *, size_t, int, int *);
 sqlite3 *__wrap_wf_db_open(const char *path, size_t n, int flags, int *rc) {
     static int seen;
-    if (strcmp(path, ":memory:") && !seen && (fault("open-path") || fault("open-error"))) {
+    if (strcmp(path, ":memory:") && !seen &&
+        (fault("open-path") || fault("open-error") || (fault("initialize-proof") && scopes == 2))) {
         seen = 1;
         pause_at('M');
         if (fault("open-error")) {
             *rc = SQLITE_CANTOPEN;
             return NULL;
+        }
+        if (fault("open-path")) {
+            sqlite3 *db = __real_wf_db_open(path, n, flags, rc);
+            report((*rc & 255) == SQLITE_CANTOPEN ? 'C' : 'O');
+            return db;
         }
     }
     return __real_wf_db_open(path, n, flags, rc);
@@ -171,12 +198,27 @@ int __wrap_wf_dir_link(int from, const char *path, size_t n, int to, const char 
 
 ssize_t __real_pread(int, void *, size_t, off_t);
 ssize_t __wrap_pread(int fd, void *dst, size_t n, off_t at) {
-    if (fault("journal-deadline") && n == 28 && !at) {
+    // Past the deadline a completed read must fail, and an interrupted one
+    // must not start again. Neither may rely on the other or on entry.
+    int expire = fault("journal-deadline") || fault("journal-retry");
+    if (expire && resumed) report('Q');
+    else if (expire && n == 28 && !at) {
         ssize_t got = __real_pread(fd, dst, n, at);
         if (got != 28 || memcmp(dst, "\xd9\xd5\x05\xf9\x20\xa1\x63\xd7", 8)) _exit(85);
         pause_at('H');
         resumed = 1;
-        return got;
+        if (fault("journal-deadline")) return got;
+        errno = EINTR;
+        return -1;
+    }
+    static int record, trailer;
+    if (fault("reuse-trailer") && n == 8 && !trailer) {
+        trailer = 1;
+        pause_at('E'); // header, reservation and size taken, last bytes unread
+    }
+    if (fault("reuse-record") && n == 4104 && !record) {
+        record = 1;
+        pause_at('C'); // header and reservation checked, first record unread
     }
     if ((fault("short") || fault("short-eof") || fault("short-error")) && at + n == 8192) {
         // Split across both the header and the page boundary. The driver
