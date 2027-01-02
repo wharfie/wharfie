@@ -11,8 +11,10 @@ priv fn run() -> u8 needs { roles.Os, stage.Files, std.sys.Stdio } fails { stage
     }
     let app = stage.load()?
     let input = roles.mapper(app, prefix.len())?
-    let _ = stage.request(app, "check", "check", input)?
-    let bytes = codec.canonical(input) ?? fail stage.Error { code: "MAPPER" }
+    // Only the provider can earn a MAPPER refusal in this probe. A forged
+    // path that reaches the independent request check must fail the test.
+    let _ = stage.request(app, "check", "check", input) ?? fail stage.Error { code: "REQUEST" }
+    let bytes = codec.canonical(input) ?? fail stage.Error { code: "ENCODE" }
     std.sys.Stdio.write_out(bytes)?
     0
 }

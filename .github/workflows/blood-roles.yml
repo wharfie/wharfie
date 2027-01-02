@@ -45,7 +45,7 @@ jobs:
           test "$(git rev-parse HEAD:experiments/blood-runtime/toolchain)" = 50d839ea3d639a2d4cc62d30a8ed67c6770b911e
           test "$(git rev-parse HEAD:engines/blood/codec/lib)" = cec2615884e20bc58e9066a48e589bec00a8219d
           test "$(git rev-parse HEAD:engines/blood/stage/lib)" = 66e0001f0b44625417298ddd9cf173f7d33bbcb5
-          test "$(git rev-parse HEAD:conformance/v1/driver)" = 83bf8733aec9ab3e3b38fe69ba0e5e8683437a7a
+          test "$(git rev-parse HEAD:conformance/v1/driver)" = 1a9287e2e2196d7e7693d12c3ce61b7271999f83
           test "$(git rev-parse HEAD:conformance/v1/driver/witness.go)" = d40a61c5762f1a5b84d301d36921c40f91b62ce0
           if [[ ! -x /usr/lib/llvm-18/bin/ld.lld ]]; then
             sudo apt-get update

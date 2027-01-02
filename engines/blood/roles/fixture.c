@@ -67,7 +67,7 @@ int main(int argc, char **argv) {
     if (strlen(p) == 4096 && open(p, O_RDONLY) >= 0) return 41;
     if (IS("before-limit")) usleep(4700000);
     if (IS("after-limit")) {
-        // Complete a valid response during the supervisor's drain window.
+        // A valid response just after expiry, even if both readers paused.
         signal(SIGTERM, SIG_IGN);
         usleep(5040000);
     }

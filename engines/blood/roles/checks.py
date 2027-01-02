@@ -42,8 +42,8 @@ sys.path.insert(0, str(DRIVER))
 from contract import (MANIFEST, SCHEDULES, TRIALS, Violation, canonical, inventory, measured,
                       packed, read, require, sha)
 from oracle import wire_bytes
-from processes import (PATH_AT, PATH_FD, EntryAudit, MapperTimeout, compose, group_gone,
-                       sample, signal_target, unresolved)
+from processes import (PATH_AT, PATH_FD, SIGNAL_CALLS, EntryAudit, MapperTimeout, accepted_bytes,
+                       buffers, compose, group_gone, sample, signal_target, unresolved)
 from trial import SENTINEL, contents, fresh
 
 PROBE, WITNESS, FIXTURE = map(Path, sys.argv[1:4])
@@ -53,6 +53,7 @@ PREFIX = ["check" if a == "N" else a for a in MANIFEST["commands"]["start"][:-1]
 CONTROLS = {"WHARFIE_SETTING_OTHER": "secret", "WHARFIE_NATIVE_UNUSED": "secret",
             "WHARFIE_TEST_PRIVATE": "secret", "WHARFIE_DATA_ROOT_EXTRA": "ordinary"}
 PRIVATE_OPERAND = "private-operand-sentinel"
+STAMP_BYTES = 16  # two big-endian monotonic nanosecond samples in one pipe write
 
 
 def go_version(handler):
@@ -240,6 +241,14 @@ def read_source(pid, register):
     return os.readlink(f"/proc/{pid}/fd/{c_int(register).value}")
 
 
+def exec_bounds(record):
+    require(len(record) == STAMP_BYTES, "stamp-size")
+    upper = int.from_bytes(record[:8], "big")
+    lower = int.from_bytes(record[8:], "big")
+    require(0 < lower <= upper <= time.monotonic_ns(), "stamp-order")
+    return lower / 1e9, upper / 1e9
+
+
 class ExecPause(EntryAudit):
     """Hold execveat, then let exactly one observer run across exec."""
 
@@ -254,25 +263,25 @@ class ExecPause(EntryAudit):
             require(self.pending is None, "repeat-exec")
             self.pending = pid
             return False
-        if (number == 1 and args[0] == 2 and args[2] == 1 and
+        if (number == 1 and c_int(args[0]).value == 2 and args[2] == 1 and
                 pid not in self.obs.commands and sample(pid, args[1], 1) == b"G"):
             def released(size):
                 require(size == 1 and self.clock is None, "gate-write")
                 self.clock = pid
             return released
         if self.target == "published":
-            if number == 1 and pid == self.clock and args[0] == 1:
+            if number == 1 and pid == self.clock and c_int(args[0]).value == 1:
                 def written(size):
-                    require(size == args[2] == 8, "stamp-write")
+                    require(size == args[2] == STAMP_BYTES, "stamp-write")
                     self.record = sample(pid, args[1], size)
                     self.pipe = os.readlink(f"/proc/{pid}/fd/1")
                     self.published = time.monotonic()
                     hold_stop(self.obs, pid)
                 return written
-            if (number == 0 and pid in self.obs.commands and self.published and args[2] == 8
+            if (number == 0 and pid in self.obs.commands and self.published and args[2] == STAMP_BYTES
                     and read_source(pid, args[0]) == self.pipe):
                 def read_back(size):
-                    require(size == 8 and sample(pid, args[1], size) == self.record and
+                    require(size == STAMP_BYTES and sample(pid, args[1], size) == self.record and
                             self.clock in self.obs.parked, "live-stamp")
                     self.consumed = time.monotonic()
                 return read_back
@@ -281,7 +290,7 @@ class ExecPause(EntryAudit):
         if self.target in ("submitter", "published"):
             if number != 61 or pid not in self.obs.commands:  # first wait4, before local read
                 return
-        elif number != 0 or pid != self.clock or args[0] != 0:  # first read after G
+        elif number != 0 or pid != self.clock or c_int(args[0]).value != 0:  # first read after G
             return
         self.held = pid
         return False
@@ -303,6 +312,8 @@ class ExecPause(EntryAudit):
         if self.target == "published":
             parked.add(self.clock)
             require(self.published and self.published < obs.mappers[0].at + .25, "prompt-publication")
+            lower, upper = exec_bounds(self.record)
+            require(lower <= obs.mappers[0].at and upper <= self.published, "published-bounds")
         require(obs.parked == parked, "observer-cut")
         print(self.target, "held through exec +", int((time.monotonic()-obs.mappers[0].at)*1000), "ms")
         obs.unpark(self.held)
@@ -327,6 +338,64 @@ def reaped_children(obs, parent, leader):
                 not Path(f"/proc/{child}").exists() for child in owned), "scratch-before-reap")
 
 
+class MapperReply(EntryAudit):
+    """Verify both reaps, scratch removal and the actual operator writes, in order."""
+
+    def __init__(self, obs):
+        super().__init__((1, 20, 263, 322), self.check_reply)
+        self.obs = obs
+        self.leader = self.scratch = self.first_write = self.first_removal = None
+        self.removed = []
+        self.out, self.err = bytearray(), bytearray()
+
+    def check_reply(self, pid, number, args):
+        if number == 322:
+            # Even a blocked or failed exec has a real scratch directory.
+            require(self.leader is None and pid not in self.obs.commands, "mapper-exec-count")
+            self.leader = pid
+            self.scratch = Path(f"/proc/{pid}/cwd").resolve(strict=True)
+            return
+        cmd = self.obs.commands.get(pid)
+        if cmd is None:
+            return
+        if number == 263:
+            if args[2] & 512:  # unlinkat(AT_REMOVEDIR), including nested cleanup
+                reaped_children(self.obs, pid, self.leader)
+                if not self.removed:
+                    self.first_removal = time.monotonic()
+                self.removed.append(pid)
+            return
+        # Linux uses the low int, even with nonzero high register bits.
+        # Match the real output pipes, including any descriptor aliases.
+        target = os.stat(f"/proc/{pid}/fd/{c_int(args[0]).value}")
+        if os.path.samestat(target, os.fstat(cmd.proc.stdout.fileno())):
+            stream = self.out
+        elif os.path.samestat(target, os.fstat(cmd.proc.stderr.fileno())):
+            stream = self.err
+        else:
+            return
+        require(self.removed and not os.path.lexists(self.scratch), "reply-before-cleanup")
+        if self.obs.mappers:
+            app, = self.obs.mappers
+            require(app.pid == self.leader and app.scratch == self.scratch, "reply-scratch")
+            self.obs.scratch.verify(app)
+        at = time.monotonic()
+        vectors = buffers(pid, number, args)
+
+        def accepted(size):
+            if size > 0:
+                if self.first_write is None:
+                    self.first_write = at
+                stream.extend(accepted_bytes(pid, vectors, size, cmd.limit - len(stream)))
+
+        return accepted
+
+    def finish(self, cmd, end=None):
+        result = cmd.finish(end)
+        require(self.first_write is not None and (self.out, self.err) == result[1:], "reply-writes")
+        return result
+
+
 def mapper(build, label, items, *, good=False, status=0, extra=False, pause=None):
     case = "wire-01" if label in FAULTS else "mapper-01" if not extra and label in SPEC["suffix"] else "private"
     with trial(build, case, label) as t:
@@ -341,23 +410,13 @@ def mapper(build, label, items, *, good=False, status=0, extra=False, pause=None
         obs.expect_stdout("mapper", expected)
         timeout = MapperTimeout(obs) if label == "timeout" else None
         cut = ExecPause(obs, pause) if pause else None
-        removed = []
+        reply = MapperReply(obs)
         lookups = []
         paths = no_lookup(t, suffix)
         if extra and label in SPEC["accept"]:
             paths = lookup_control(paths, lookups)
 
-        def check(pid, number, args):
-            if not obs.mappers or pid not in obs.commands:
-                return
-            app, = obs.mappers
-            if number == 263 and args[2] == 512:  # unlinkat(AT_REMOVEDIR)
-                reaped_children(obs, pid, app.pid)
-                removed.append(time.monotonic())
-            if number == 1 and args[0] in (1, 2):
-                require(removed and not app.scratch.exists(), "reply-before-cleanup")
-
-        audit = compose(EntryAudit((1, 263), check), cut, timeout, paths)
+        audit = compose(reply, cut, timeout, paths)
         # Exercise the mapper's own umask and closure of a real inherited
         # control fd. The driver normally starts with umask 077 already.
         previous = os.umask(0o027)
@@ -368,11 +427,11 @@ def mapper(build, label, items, *, good=False, status=0, extra=False, pause=None
             os.umask(previous)
         if cut:
             cut.release(cmd)
-        result = cmd.finish()
+        result = reply.finish(cmd)
         app, = obs.mappers
         require(obs.execs == [cmd.proc.pid, app.pid] and app.parent == cmd.proc.pid, "one-mapper")
         require(app.argv == [str(t.stage/"handler"), *suffix], "raw-argv")
-        require(removed and not app.scratch.exists() and not obs.live, "group-cleanup")
+        require(reply.removed and not app.scratch.exists() and not obs.live, "group-cleanup")
         if cut:
             cut.verify(app)
         if timeout:
@@ -405,7 +464,7 @@ def mapper(build, label, items, *, good=False, status=0, extra=False, pause=None
         elif label == "helper":
             helper, = [pid for pid, parent in obs.parents.items() if parent == app.pid]
             require(obs.exits[helper] == -signal.SIGKILL and not Path(f"/proc/{helper}").exists()
-                    and not obs.adopted and removed[0] - app.at < 2, "helper-reap")
+                    and not obs.adopted and reply.first_removal - app.at < 2, "helper-reap")
         elif not timeout:
             require(elapsed < 5, "slow-exit")
 
@@ -484,11 +543,14 @@ def changes():
                         leaf.write_bytes(FIXTURE.read_bytes())
                         leaf.chmod(0o500)
 
-                audit = compose(no_lookup(t), EntryAudit((437, 322), exchange))
+                reply = MapperReply(t.observer) if role == "mapper" and cut == "sealed" else None
+                audit = compose(no_lookup(t), EntryAudit((437, 322), exchange), reply)
                 argv = ["ctl"] if role == "cli" else PREFIX + [str(t.path)]
                 try:
-                    cmd = t.command(role, argv=argv, overrides=overrides, audit=audit)
-                    result = cmd.finish()
+                    # The driver attaches its pinned ScratchAudit to start.
+                    op = "start" if role == "mapper" else "cli"
+                    cmd = t.command(op, argv=argv, overrides=overrides, audit=audit)
+                    result = reply.finish(cmd) if reply else cmd.finish()
                     if cut in ("absent", "recheck", "sealed"):
                         require(saved.exists(), "missed-exchange")
                     if cut == "sealed":
@@ -516,7 +578,8 @@ def failed_exec():
         bad.write_bytes(b"not an executable")
         with trial(config(bad, "invalid-image"), "private", "failed-exec") as t:
             obs = t.observer
-            attempted, reported, removed = [], [], []
+            attempted, reported = [], []
+            reply = MapperReply(obs)
 
             def check(pid, number, args):
                 if number == 322:
@@ -530,15 +593,11 @@ def failed_exec():
                         require(size == 2, "failure-write")
                         reported.append(pid)
                     return written
-                if number == 263 and args[2] == 512 and pid in obs.commands:
-                    leader, = attempted
-                    reaped_children(obs, pid, leader)
-                    removed.append(pid)
 
             cmd = t.command("start", argv=PREFIX + [str(t.path)], overrides=CONTROLS,
-                            audit=compose(no_lookup(t), EntryAudit((1, 263, 322), check)))
-            require(cmd.finish() == (6, b"", b"IO\n"), "failed-exec")
-            require(obs.execs == removed == [cmd.proc.pid] and attempted == reported
+                            audit=compose(no_lookup(t), reply, EntryAudit((1, 322), check)))
+            require(reply.finish(cmd) == (6, b"", b"IO\n"), "failed-exec")
+            require(obs.execs == reply.removed == [cmd.proc.pid] and attempted == reported == [reply.leader]
                     and obs.exits[attempted[0]] == 127, "failed-exec-cleanup")
             print("returned ENOEXEC, two failure bytes, IO, both reaped")
 
@@ -550,7 +609,8 @@ def abrupt_death(build, after):
     with trial(build, "private", label) as t:
         obs = t.observer
         original = obs.launch
-        attempts, removed = [], []
+        attempts = []
+        reply = MapperReply(obs)
         ack, eof = None, False
         obs.expect_stdout("mapper", b"")
 
@@ -568,7 +628,7 @@ def abrupt_death(build, after):
                     return False
             if number == 1:
                 require(pid not in attempts, "unexpected-child-write")
-                if args[0] == 2 and args[2] == 1 and sample(pid, args[1], 1) == b"G":
+                if c_int(args[0]).value == 2 and args[2] == 1 and sample(pid, args[1], 1) == b"G":
                     ack = os.readlink(f"/proc/{pid}/fd/0")
             if (number == 0 and pid in obs.commands and ack and args[2] == 1 and
                     read_source(pid, args[0]) == ack):
@@ -577,21 +637,17 @@ def abrupt_death(build, after):
                     require(size <= 0, "unexpected-failure-byte")
                     eof = size == 0
                 return status
-            if number == 263 and args[2] == 512:
-                leader, = attempts
-                reaped_children(obs, pid, leader)
-                removed.append(pid)
 
         obs.launch = launch
         cmd = t.command("start", argv=PREFIX + [str(t.path)], overrides=CONTROLS,
-                        audit=compose(no_lookup(t), EntryAudit((0, 1, 263, 322), check)))
+                        audit=compose(no_lookup(t), reply, EntryAudit((0, 1, 322), check)))
         obs.wait(lambda: attempts and attempts[0] in obs.parked, cmd.begin + 3, "death-cut")
         leader, = attempts
         require(obs.execs == [cmd.proc.pid] + ([leader] if after else []), "death-side")
         scratch = Path(f"/proc/{leader}/cwd").resolve(strict=True)
         os.kill(leader, signal.SIGKILL)
-        require(cmd.finish() == (2, b"", b"MAPPER\n"), "signal-refusal")
-        require(eof and obs.exits[leader] == -signal.SIGKILL and removed == [cmd.proc.pid] and
+        require(reply.finish(cmd) == (2, b"", b"MAPPER\n"), "signal-refusal")
+        require(eof and obs.exits[leader] == -signal.SIGKILL and reply.removed == [cmd.proc.pid] and
                 not scratch.exists() and len(obs.mappers) == int(after), "signal-cleanup")
         if after:
             obs.check_stdout(obs.mappers[0], -signal.SIGKILL)
@@ -599,26 +655,28 @@ def abrupt_death(build, after):
 
 
 def setup_boundary(build, late):
-    """Cross the actual 60 s watchdog with one or both stale ack reads."""
+    """Hold both readers at real EAGAIN returns across exec or setup expiry."""
     with trial(build, "private", "setup-" + late) as t:
         obs = t.observer
-        path = "/setup"
+        reply = MapperReply(obs)
+        gap = late == "gap"
+        path = "/after-limit" if gap else "/setup"
         late_exec = late == "late-exec"
         if late != "expired":
             obs.expect_stdout("mapper", fixture_bytes("setup", path))
         leader = clock = ack = stamp = None
-        empty, eof, signals = set(), {}, {}
-        published, consumed, removed = [], [], []
-        record, replies = None, []
+        opened, eof, signals = {}, {}, {}
+        published, consumed = [], []
+        record = None
         wide_fd = False
 
         def check(pid, number, args):
-            nonlocal leader, clock, ack, stamp, wide_fd
+            nonlocal leader, clock, ack, stamp, record, wide_fd
             if number == 322:
                 require(leader is None, "setup-exec-count")
                 leader = pid
                 return False
-            if number == 1 and args[0] == 2 and args[2] == 1 and sample(pid, args[1], 1) == b"G":
+            if number == 1 and c_int(args[0]).value == 2 and args[2] == 1 and sample(pid, args[1], 1) == b"G":
                 def gate(size):
                     nonlocal clock, ack, stamp
                     require(size == 1 and clock is None, "setup-gate")
@@ -626,15 +684,14 @@ def setup_boundary(build, late):
                     ack = os.readlink(f"/proc/{pid}/fd/0")
                     stamp = os.readlink(f"/proc/{pid}/fd/1")
                 return gate
-            if (number == 0 and clock and args[2] in (1, 8) and
+            if (number == 0 and clock and args[2] in (1, STAMP_BYTES) and
                     (pid == clock or pid in obs.commands)):
                 source = read_source(pid, args[0])
                 wide_fd |= args[0] > 0xffffffff
                 if source == ack:
                     def status(size):
-                        if pid not in empty:
+                        if pid not in opened:
                             require(size == -errno.EAGAIN, "setup-ack")
-                            empty.add(pid)
                             hold_stop(obs, pid)
                         elif late == "expired" and pid == clock and parent in obs.parked:
                             # The submitter has reached kill(clock). Complete
@@ -643,61 +700,97 @@ def setup_boundary(build, late):
                             hold_stop(obs, pid)
                         elif size == 0:
                             eof[pid] = time.monotonic()
+                        if size == -errno.EAGAIN:
+                            opened[pid] = time.monotonic()
                     return status
                 if source == stamp:
                     def received(size):
-                        if size == 8:
-                            if late_exec:
-                                require(pid in obs.commands and sample(pid, args[1], size) == record,
-                                        "late-stamp-read")
+                        if size == STAMP_BYTES:
+                            require(pid in obs.commands and sample(pid, args[1], size) == record,
+                                    "setup-stamp-read")
                             consumed.append(time.monotonic())
                     return received
-            if number == 1 and pid == clock and args[0] == 1:
+            if number == 1 and pid == clock and c_int(args[0]).value == 1:
+                # The receiver's return stop can precede the sender's.
+                require(read_source(pid, args[0]) == stamp and record is None and
+                        args[2] == STAMP_BYTES, "setup-stamp-pipe")
+                record = sample(pid, args[1], STAMP_BYTES)
+
                 def sent(size):
-                    nonlocal record
-                    require(size == args[2] == 8, "setup-stamp")
-                    if late_exec:
-                        require(read_source(pid, args[0]) == stamp, "late-stamp-pipe")
-                        record = sample(pid, args[1], size)
+                    require(size == STAMP_BYTES and sample(pid, args[1], size) == record, "setup-stamp")
                     published.append(time.monotonic())
                 return sent
-            if number == 1 and pid == leader and args[0] == 1 and not consumed:
+            if number == 1 and pid == leader and c_int(args[0]).value == 1 and not consumed and not gap:
                 # In the late-exec case, let the valid reply finish after
                 # publication while the submitter is still stopped. For a
                 # timely exec, keep the mapper live through reconciliation.
                 if not (late_exec and published):
                     return False
-            if late_exec and number in (1, 20) and pid in obs.commands and c_int(args[0]).value in (1, 2):
-                require(removed == [pid] and not scratch.exists(), "late-reply-before-cleanup")
-                replies.append(time.monotonic())
-            if number == 62 and pid in obs.commands and leader:
+            if number in SIGNAL_CALLS and pid in obs.commands and leader:
                 target, sig = signal_target(pid, number, args)
+                sig = c_int(sig).value
                 if (late == "expired" and target == clock and sig == signal.SIGKILL
                         and clock not in obs.exits):
                     require(time.monotonic() >= cmd.begin + 60, "early-clock-retirement")
                     return False
                 if target in (leader, -leader) and sig:
+                    if late == "expired":
+                        require(leader in obs.parked and leader in obs.live, "setup-survivor")
                     at = time.monotonic()
-                    def signalled(rc):
-                        require(rc == 0, "setup-signal")
-                        signals.setdefault(sig, at)
-                    return signalled
-            if number == 263 and args[2] == 512:
-                reaped_children(obs, pid, leader)
-                removed.append(pid)
 
-        audit = compose(no_lookup(t, [path]), EntryAudit((0, 1, 20, 62, 263, 322), check))
+                    def signalled(rc):
+                        require(rc == 0 and sig not in signals, "setup-signal")
+                        signals[sig] = at
+                    return signalled
+
+        audit = compose(no_lookup(t, [path]), reply, EntryAudit((0, 1, 322, *SIGNAL_CALLS), check))
         cmd = t.command("start", argv=PREFIX + [path], overrides=CONTROLS, audit=audit)
         parent = cmd.proc.pid
-        obs.wait(lambda: leader and clock and empty == {parent, clock}, cmd.begin + 3, "setup-cuts")
+        obs.wait(lambda: leader and clock and set(opened) == {parent, clock}, cmd.begin + 3, "setup-cuts")
         require(obs.parked == {parent, clock, leader} and not obs.mappers, "setup-stops")
         scratch = Path(f"/proc/{leader}/cwd").resolve(strict=True)
         fork = obs.fork_times[leader]
         # All three tasks are stopped. Leave the real clock and production
         # limits intact. The setup origin lies between cmd.begin and fork.
-        release_at = fork + (60.25 if late_exec else 58.75)
+        release_at = max(opened.values()) + .4 if gap else fork + (60.25 if late_exec else 58.75)
         time.sleep(max(0, release_at - time.monotonic()))
-        if late == "expired":
+        if gap:
+            # Both pre-exec reads remain stopped while the mapper runs.
+            # A lower sample taken at either EAGAIN return or at the next
+            # (EOF) read would incorrectly admit the fixture's valid reply.
+            obs.unpark(leader)
+            obs.wait(lambda: obs.mappers and time.monotonic() >= obs.mappers[0].at + 1.2,
+                     release_at + 3, "gap-exec")
+            app, = obs.mappers
+            require(obs.execs == [parent, leader] and app.pid == leader and app.argv[1:] == [path]
+                    and release_at <= app.at and obs.parked == {parent, clock} and leader in obs.live
+                    and not (eof or published or consumed or signals), "gap-order")
+            resumed = time.monotonic()
+            obs.unpark(clock)
+            obs.unpark(parent)
+            obs.wait(lambda: consumed and clock in obs.exits and set(eof) == {parent, clock},
+                     app.at + 1.7, "gap-reconcile")
+            written, = published
+            seen, = consumed
+            lower, upper = exec_bounds(record)
+            require(obs.exits[clock] == 0 and lower <= opened[clock] < release_at
+                    and app.at + 1.2 <= resumed <= min(eof.values()) and eof[clock] <= upper <= written
+                    and resumed <= seen and leader in obs.live, "gap-bounds")
+            require(reply.finish(cmd, app.at + 6) == (2, b"", b"MAPPER\n"), "gap-refusal")
+            obs.check_stdout(app, 0)
+            sent = obs.first_write[leader]
+            exited = obs.exit_times[leader]
+            require(app.at + 5 <= sent <= exited < app.at + 5.55 and exited <= reply.first_write
+                    and not signals and not any(t.root.iterdir()), "gap-reply-window")
+
+            def from_exec(at):
+                return round((at - app.at) * 1000, 3)
+
+            evidence = dict(case=late, resumeMs=from_exec(resumed), firstEofMs=from_exec(min(eof.values())),
+                            clockLowerMs=from_exec(lower), clockUpperMs=from_exec(upper),
+                            stampReadMs=from_exec(seen), frameMs=from_exec(sent), handlerExit=obs.exits[leader],
+                            refusalMs=from_exec(reply.first_write), refusal="MAPPER", accepted=False, signals=0)
+        elif late == "expired":
             obs.unpark(clock)
             obs.unpark(parent)
             # At expiry the sibling can exit on its own or be retired by
@@ -708,12 +801,14 @@ def setup_boundary(build, late):
             held_kill = parent in obs.parked
             if held_kill:
                 obs.unpark(parent)
-            require(cmd.finish(fork + 63) == (6, b"", b"IO\n"), "setup-expiry")
+            require(reply.finish(cmd, fork + 63) == (6, b"", b"IO\n"), "setup-expiry")
             require(obs.execs == [parent] and not obs.mappers and not published and
                     obs.exits[leader] == -signal.SIGKILL and
-                    cmd.begin + 60 <= min(signals.values()) <= signals[signal.SIGKILL] < fork + 60.5,
+                    list(signals) == [signal.SIGTERM, signal.SIGKILL] and
+                    cmd.begin + 60.05 <= signals[signal.SIGTERM] < signals[signal.SIGKILL] < fork + 60.5
+                    and cmd.begin + 60.2 <= signals[signal.SIGKILL],
                     "setup-bound")
-            evidence = dict(case=late, firstSignalMs=int((min(signals.values())-fork)*1000),
+            evidence = dict(case=late, firstSignal="TERM", firstSignalMs=int((signals[signal.SIGTERM]-fork)*1000),
                             killMs=int((signals[signal.SIGKILL]-fork)*1000), handlerExecs=0, refusal="IO",
                             heldClockKill=held_kill, clockExit=obs.exits[clock])
         elif late_exec:
@@ -729,9 +824,9 @@ def setup_boundary(build, late):
             obs.unpark(clock)
             obs.wait(lambda: published and clock in obs.exits, fork + 62, "late-publication")
             written, = published
-            stamped = int.from_bytes(record, "big") / 1e9
+            lower, stamped = exec_bounds(record)
             require(obs.exits[clock] == 0 and obs.parked == {parent, leader} and set(eof) == {clock}
-                    and app.at <= eof[clock] <= stamped <= written, "late-only-stamp")
+                    and lower <= opened[clock] < app.at <= eof[clock] <= stamped <= written, "late-only-stamp")
             # A complete valid frame and zero exit would succeed if any
             # nonzero timestamp could satisfy preparation.
             obs.unpark(leader)
@@ -739,10 +834,10 @@ def setup_boundary(build, late):
             require(obs.exits[leader] == 0 and obs.parked == {parent} and not consumed, "late-ready")
             resumed = time.monotonic()
             obs.unpark(parent)
-            require(cmd.finish(fork + 63) == (6, b"", b"IO\n"), "late-exec-refusal")
+            require(reply.finish(cmd, fork + 63) == (6, b"", b"IO\n"), "late-exec-refusal")
             obs.check_stdout(app, 0)
             seen, = consumed
-            require(replies and written <= resumed <= seen <= replies[0] and not signals
+            require(written <= resumed <= seen <= reply.first_write and not signals
                     and not any(t.root.iterdir()), "late-exec-effects")
 
             def ms(at):
@@ -750,11 +845,14 @@ def setup_boundary(build, late):
 
             evidence = dict(case=late, forkToExecMs=ms(app.at), firstEofMs=ms(eof[clock]),
                             stampMs=ms(stamped), stampWriteMs=ms(written), resumeMs=ms(resumed),
-                            stampReadMs=ms(seen), refusalMs=ms(replies[0]), handlerExit=obs.exits[leader],
+                            stampReadMs=ms(seen), refusalMs=ms(reply.first_write), handlerExit=obs.exits[leader],
                             refusal="IO", accepted=False, rootEmpty=True, reapedBeforeRemoval=True)
         else:
             first, second = (clock, parent) if late == "submitter" else (parent, clock)
             obs.unpark(first)
+            # Establish a recent lower bound with the running observer.
+            # Keep the other stopped at its original stale EAGAIN.
+            obs.wait(lambda: opened[first] >= release_at, cmd.begin + 60, "setup-open")
             obs.unpark(leader)
             obs.wait(lambda: first in eof and leader in obs.parked and time.monotonic() >= fork + 60.25,
                      fork + 61, "setup-crossing")
@@ -765,16 +863,19 @@ def setup_boundary(build, late):
             obs.wait(lambda: consumed and clock in obs.exits, fork + 62, "setup-reconcile")
             written, = published
             seen, = consumed
+            lower, upper = exec_bounds(record)
+            require(lower <= min(opened[clock], app.at) and eof[clock] <= upper <= written
+                    and (lower >= release_at if first == clock else lower < release_at), "setup-bounds")
             require(obs.exits[clock] == 0 and seen >= fork + 60 and
                     (written < cmd.begin + 60 if first == clock else written >= fork + 60), "setup-order")
             obs.unpark(leader)
-            require(cmd.finish(fork + 63) == (0, canonical(dict(path=path)), b""), "setup-reply")
+            require(reply.finish(cmd, fork + 63) == (0, canonical(dict(path=path)), b""), "setup-reply")
             obs.check_stdout(app, 0)
             require(app.pid == leader and app.argv[1:] == [path] and not signals, "setup-handler")
             evidence = dict(late=late, forkToExecMs=int((app.at-fork)*1000),
                             firstEofMs=int((eof[first]-fork)*1000), stampWriteMs=int((written-fork)*1000),
                             stampReadMs=int((seen-fork)*1000), readFdHighBits=wide_fd, accepted=True)
-        require(removed == [parent] and not scratch.exists(), "setup-cleanup")
+        require(reply.removed == [parent] and not scratch.exists(), "setup-cleanup")
         return evidence
 
 
@@ -798,7 +899,7 @@ def setup_check(build, late):
 def preparation():
     # Isolate each tracer and its waitpid(-1) in its own Linux process.
     build = config(FIXTURE)
-    orders = ("submitter", "sibling", "expired", "late-exec")
+    orders = ("submitter", "sibling", "expired", "late-exec", "gap")
     with ProcessPoolExecutor(len(orders), mp_context=get_context("fork")) as pool:
         results = list(pool.map(setup_check, [build] * len(orders), orders))
     for result in results:
@@ -835,8 +936,8 @@ def adversaries():
         diagnostics(t)
     for label in SPEC["accept"]:
         mapper(build, label, SPEC["suffix"][label], good=True, extra=True)
-    mapper(build, "before-limit", ["/before-limit"], good=True, extra=True, pause="sibling")
     for target in ("submitter", "sibling"):
+        mapper(build, "before-limit", ["/before-limit"], good=True, extra=True, pause=target)
         mapper(build, "after-limit", ["/after-limit"], extra=True, pause=target)
     mapper(build, "parked-clock", ["/parked-clock"], good=True, extra=True, pause="stuck")
     for name in ("zero", "oversize", "short-header", "short-body", "duplicate", "extra", "nested",
@@ -846,8 +947,10 @@ def adversaries():
         killed = name in ("stall", "closed-hang", "oversize-live", "trailing-live", "invalid-live")
         code = -signal.SIGKILL if killed else -signal.SIGTERM if name == "signalled" else 0
         mapper(build, name, ["/"+name], good=name in ("split-max", "cleanup"), status=code, extra=True)
-    for i, p in enumerate(["", "relative", "path:4097"]):
-        mapper(build, f"forged-path-{i}", [p], extra=True)
+    # Echo the exact invalid bytes in a well-formed, successful frame.
+    # A rejection by stage.request would give REQUEST, failing these trials.
+    for name in ("empty", "relative", "path-4097"):
+        mapper(build, "forged-" + name, SPEC["suffix"][name], extra=True)
 
 
 if __name__ == "__main__":

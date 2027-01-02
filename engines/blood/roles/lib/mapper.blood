@@ -61,7 +61,9 @@ priv fn observe(pid: i32, out: i32, first: u64, stamp: i32, mut result: Outcome,
     let exited = false
     loop {
         if !reap_clock(stamp, exited, mut result) { fail io() }
-        if now()? >= result.deadline { fail invalid() }
+        // A live mapper gets five full seconds even across slow setup.
+        // Only the upper bound proves that interval has elapsed.
+        if now()? >= result.upper + LIMIT { fail invalid() }
         let progress = receive(out, first, mut f)?
         if !exited {
             let seen = Os.waitid(pid, EXITED)
@@ -69,7 +71,7 @@ priv fn observe(pid: i32, out: i32, first: u64, stamp: i32, mut result: Outcome,
                 exited = true
             } else if seen != 0 && seen != -4 { fail io() }
         }
-        if now()? >= result.deadline { fail invalid() }
+        if now()? >= result.upper + LIMIT { fail invalid() }
         if exited && result.clock == 0 {
             if !alone(pid)? { fail invalid() }
             if f.eof { return }
@@ -87,7 +89,8 @@ priv fn stop(pid: i32, sig: i32) -> bool needs { Os } {
 
 priv struct Outcome {
     code: str = ""
-    deadline: i64 = 0
+    lower: i64 = 0 // latest proven pre-exec time
+    upper: i64 = 0 // earliest observed exec-status EOF
     clock: i32 = 0
     stamped: bool = false
     retiring: bool = false
@@ -151,7 +154,9 @@ priv fn finish(pid: i32, out: i32, stamp: i32, eof: bool, mut result: Outcome) n
         if result.reaped && closed {
             let end = Os.ns(1)
             if end < start || end - start >= LIMIT { result.code = "IO" }
-            if result.code == "" && end >= result.deadline { result.code = "MAPPER" }
+            // Require proof of timely completion even if both observers
+            // slept across exec. All available bounds are final after reap.
+            if result.code == "" && end >= result.lower + LIMIT { result.code = "MAPPER" }
             return
         }
         turns += 1
