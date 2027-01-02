@@ -198,7 +198,7 @@ def fixture_bytes(label, path):
     # Independently check the accepted bytes even when the test executable
     # exits abnormally or is killed while holding a partial frame open.
     raw = {"zero": "00000000", "oversize": "00100001", "short-header": "0000",
-           "short-body": "000000027b", "oversize-live": "ffffffff",
+           "short-body": "000000027b", "oversize-live": "00100001",
            "invalid-live": "000000017b", "stall": "000000207b"}
     if label in raw:
         return bytes.fromhex(raw[label])
@@ -206,7 +206,10 @@ def fixture_bytes(label, path):
     value = dict(path="/different" if label == "changed" else path)
     if label == "nested":
         value["x"] = 0
-    body = canonical(dict(input=value, processVersion=version))
+    document = dict(input=value, processVersion=version)
+    if label == "unversioned":
+        del document["processVersion"]
+    body = canonical(document)
     if label == "duplicate":
         body = body.replace(b'"}', b'","p\\u0061th":"/duplicate"}')
     if label == "extra":
@@ -420,10 +423,15 @@ def mapper(build, label, items, *, good=False, status=0, extra=False, pause=None
         # Exercise the mapper's own umask and closure of a real inherited
         # control fd. The driver normally starts with umask 077 already.
         previous = os.umask(0o027)
+        # An ignored SIGCHLD survives exec. Unless the engine restores the
+        # default, Linux reaps the mapper before its status can be read.
+        ignored = signal.SIG_IGN if label == "deleted" else signal.SIG_DFL
+        children = signal.signal(signal.SIGCHLD, ignored)
         try:
             offer = [{"version": 1}] if label == "deleted" else []
             cmd = t.command("start", argv=PREFIX + suffix, overrides=CONTROLS, offer=offer, audit=audit)
         finally:
+            signal.signal(signal.SIGCHLD, children)
             os.umask(previous)
         if cut:
             cut.release(cmd)
@@ -941,7 +949,7 @@ def adversaries():
         mapper(build, "after-limit", ["/after-limit"], extra=True, pause=target)
     mapper(build, "parked-clock", ["/parked-clock"], good=True, extra=True, pause="stuck")
     for name in ("zero", "oversize", "short-header", "short-body", "duplicate", "extra", "nested",
-                 "version", "wrong", "invalid", "nul", "changed", "second", "late", "helper",
+                 "version", "wrong", "unversioned", "invalid", "nul", "changed", "second", "late", "helper",
                  "cleanup", "split-max", "stall", "closed-hang", "oversize-live", "trailing-live",
                  "invalid-live", "signalled"):
         killed = name in ("stall", "closed-hang", "oversize-live", "trailing-live", "invalid-live")
@@ -949,7 +957,9 @@ def adversaries():
         mapper(build, name, ["/"+name], good=name in ("split-max", "cleanup"), status=code, extra=True)
     # Echo the exact invalid bytes in a well-formed, successful frame.
     # A rejection by stage.request would give REQUEST, failing these trials.
-    for name in ("empty", "relative", "path-4097"):
+    # The locked witness refuses two arguments itself. Echo the first here
+    # so that only the engine's own count can reject the suffix.
+    for name in ("empty", "relative", "path-4097", "multiple"):
         mapper(build, "forged-" + name, SPEC["suffix"][name], extra=True)
 
 
