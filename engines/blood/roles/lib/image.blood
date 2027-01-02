@@ -1,0 +1,94 @@
+namespace roles
+
+/// Index zero is the first argument AFTER the staged executable.
+pub fn argc() -> u64 needs { Os } { Os.argc() }
+
+/// For operator syntax only. Missing/non-text and the empty string differ.
+pub fn arg(i: u64) -> Option<str> needs { Os } {
+    let raw = Os.arg(i) ?? return .None
+    let text = raw.to_str() ?? return .None
+    .Some(move text)
+}
+
+// stage.load authenticated this spelling. It is for argv[0] only. The
+// caller must not mutate its environment between load and launch.
+priv fn display_name() -> str needs { stage.Files } fails { stage.Error } {
+    let raw = stage.Files.env(c"WHARFIE_PORTABLE_DESCRIPTOR") ?? fail integrity()
+    let path = raw.to_str() ?? fail integrity()
+    let leaf = "descriptor.json"
+    if path.len() <= leaf.len() { fail integrity() }
+    let end = path.len() - leaf.len()
+    if path.byte(0) != '/' || path.byte(end - 1) != '/' || path[end..path.len()] != leaf {
+        fail integrity()
+    }
+    let dir = path[0..end]
+    "${dir}handler"
+}
+
+priv fn seal(fd: i32, bytes: [u8]) needs { Os } fails { stage.Error } {
+    let offset: u64 = 0
+    while offset < bytes.len() {
+        let n = Os.write(fd, bytes[offset..])
+        if n == EINTR { continue }
+        if n <= 0 || n.to_u64() > bytes.len() - offset { fail io() }
+        offset += n.to_u64()
+    }
+    // F_ADD_SEALS / F_GET_SEALS: SEAL | SHRINK | GROW | WRITE, 0500.
+    if Os.chmod(fd, 320) != 0 || Os.fcntl(fd, 1033, 15) != 0 { fail io() }
+    let seals = Os.fcntl(fd, 1034, 0)
+    if seals < 0 || (seals & 15) != 15 || Os.seek(fd, 0, 0) != 0 { fail io() }
+
+    // Verify the sealed inode itself, including EOF. No second path open.
+    let hash = std.crypto.Sha256.new()
+    let block: Vec<u8> = Vec.filled(codec.MAX_BYTES, 0)
+    let measured: u64 = 0
+    loop {
+        let n = Os.read(fd, mut block, 0)
+        if n == EINTR { continue }
+        if n < 0 { fail io() }
+        if n == 0 { break }
+        measured += n.to_u64()
+        if measured > bytes.len() { fail integrity() }
+        hash.update(block[0..n.to_u64()])
+    }
+    if measured != bytes.len() || std.enc.hex_str(hash.finish()) != codec.sha256_hex(bytes) {
+        fail integrity()
+    }
+}
+
+priv fn image(app: stage.Stage) -> i32 needs { Os, stage.Files } fails { stage.Error } {
+    let bytes = stage.recheck(app)?
+    let fd = private_fd(Os.memfd(c"handler", 3)) // MFD_CLOEXEC | MFD_ALLOW_SEALING
+    if fd < 0 { fail io() }
+    try {
+        seal(fd, bytes)?
+    } catch {
+        stage.Error { code } => {
+            let _ = Os.close(fd)
+            fail stage.Error { code }
+        }
+    }
+    fd
+}
+
+// Match only the reserved families and exact store control. No decoding of
+// unrelated names or values: a caller's environment is also raw Linux data.
+priv fn reserved(i: u64) -> bool needs { Os } {
+    Os.prefix(i, c"WHARFIE_SETTING_") != 0 || Os.prefix(i, c"WHARFIE_NATIVE_") != 0 ||
+        Os.prefix(i, c"WHARFIE_PORTABLE_") != 0 || Os.prefix(i, c"WHARFIE_TEST_") != 0 ||
+        Os.prefix(i, c"WHARFIE_DATA_ROOT=") != 0
+}
+
+/// Exec in place: cwd, stdio, exit status and signals belong to the CLI.
+pub fn cli(app: stage.Stage) -> u8 needs { Os, stage.Files } fails { stage.Error } {
+    let name = display_name()?
+    let keep: Vec<u8> = []
+    for i in 0..Os.envc() {
+        keep.push(if reserved(i) { 0u8 } else { 1u8 })
+    }
+    let fd = image(app)?
+    defer { let _ = Os.close(fd) }
+    if !close_on_exec() { fail io() }
+    let _ = Os.exec(fd, name, 0, c"WHARFIE_NATIVE_MODE=cli", keep, AT_EMPTY_PATH)
+    fail io()
+}

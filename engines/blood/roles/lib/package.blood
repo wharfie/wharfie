@@ -1,0 +1,17 @@
+Package {
+    name: "roles"
+    deps: [Dep { name: "codec" }, Dep { name: "stage", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: [
+            "wf_roles_argc", "wf_roles_arg", "wf_roles_equal", "wf_roles_envc",
+            "wf_roles_prefix", "wf_roles_exec", "memfd_create", "fchmod",
+            "wf_roles_fcntl", "wf_roles_read", "wf_roles_write", "lseek",
+            "close", "close_range", "dup2", "wf_roles_pipe", "fork", "_exit",
+            "setpgid", "wf_roles_default", "wf_roles_subreaper", "wf_roles_wait",
+            "wf_roles_waitid", "wf_roles_signal", "wf_roles_ns", "usleep", "umask", "fchdir",
+            "wf_roles_random", "wf_roles_mkdir", "wf_roles_open", "wf_roles_unlink",
+            "wf_roles_stat", "fdopendir", "wf_roles_next", "closedir"
+        ]
+        linux: Link { c_sources: ["bridge.c"] }
+    }
+}
