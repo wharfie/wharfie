@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import fcntl
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -51,10 +52,34 @@ def trial(options, name):
             obs.close()
 
 
+HANDLED = {signal.SIGPIPE, signal.SIGTERM, signal.SIGCHLD}
+
+
+@contextmanager
+def signals_withheld():
+    """Start the next command with each handled signal blocked and ignored."""
+    child = EntryAudit.child
+
+    def start(audit):
+        # In the new process only, and after Popen has reset SIGPIPE.
+        for sig in HANDLED:
+            signal.signal(sig, signal.SIG_IGN)
+        signal.pthread_sigmask(signal.SIG_BLOCK, HANDLED)
+        child(audit)
+
+    EntryAudit.child = start
+    try:
+        yield
+    finally:
+        EntryAudit.child = child
+
+
 def signal_state(pid):
-    """Blocked and ignored masks. Signal n is bit n-1."""
+    """All blocked signals, and the handled ones that are ignored."""
     state = dict(row.split(":", 1) for row in Path(f"/proc/{pid}/status").read_text().splitlines())
-    return int(state["SigBlk"], 16), int(state["SigIgn"], 16)
+    blocked, ignored = (int(state[key], 16) for key in ("SigBlk", "SigIgn"))
+    return ({n for n in range(1, 65) if blocked >> n-1 & 1},
+            {sig for sig in HANDLED if ignored >> sig-1 & 1})
 
 
 def guard_image(t, pid):
@@ -132,9 +157,8 @@ def launch(t, start, *, audit=None, offer=False, cuts=(), argv=()):
                 and grant.attempt == start["attemptId"] and grant.digest == sha(frame(body)),
                 "prepared-parent")
         # Still at the exec stop. The guard ignores SIGPIPE and can inherit
-        # a blocked or ignored SIGTERM; neither may reach the handler.
-        blocked, ignored = signal_state(app.pid)
-        require(not blocked and not ignored & (1 << 12 | 1 << 14), "handler-signals")
+        # blocked or ignored signals; none of that may reach the handler.
+        require(signal_state(app.pid) == (set(), set()), "handler-signals")
 
     obs.check_start = fork
     obs.dispatch = dispatch

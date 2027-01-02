@@ -87,10 +87,13 @@ jobs:
           cp ../observe/direct.blood ../lib/direct.blood
           build probe
           echo "::notice title=Consumer SHA-256::plain=$(sha256sum "$root/plain" | cut -d' ' -f1) probe=$(sha256sum "$root/probe" | cut -d' ' -f1)"
-          for fault in wait signal interrupt interrupt-hold suffix cutoff transfer setup setup-error open-attempt mkdir-scratch open-scratch join; do
+          for fault in wait signal interrupt interrupt-hold suffix cutoff transfer setup setup-error open-attempt mkdir-scratch open-scratch join \
+              late-join wait+late-join late-group interrupt-hold+reserve adopted mask sigpipe sigterm sigchld status allowance names modes follow; do
             cp -R "$root/guard" "$root/$fault-build"
             cd "$root/$fault-build/probe"
-            python3 -I -B "$GITHUB_WORKSPACE/engines/blood/guard/fixtures/faults.py" ../lib "$fault"
+            for part in ${fault//+/ }; do
+              python3 -I -B "$GITHUB_WORKSPACE/engines/blood/guard/fixtures/faults.py" ../lib "$part"
+            done
             build "$fault"
           done
       - name: Build exact external witness
@@ -109,13 +112,18 @@ jobs:
       - name: Observe abort, immutable launch, owner death and capture
         if: ${{ !cancelled() && steps.witness.outcome == 'success' }}
         run: python3 -I -B engines/blood/guard/cuts.py "$RUNNER_TEMP/blood"
-      - name: Build held-open and full-size senders
+      - name: Build held-open, full-size and scratch senders
         id: senders
         if: ${{ !cancelled() && steps.witness.outcome == 'success' }}
         run: |
           for variant in request terminal late logs raw shy exact; do
             go build -trimpath -buildvcs=false -ldflags "-X main.variant=$variant" \
               -o "$RUNNER_TEMP/blood/$variant" engines/blood/guard/fixtures/control.go
+            sha256sum "$RUNNER_TEMP/blood/$variant"
+          done
+          for variant in exit-121 residue; do
+            go build -trimpath -buildvcs=false -ldflags "-X main.variant=$variant" \
+              -o "$RUNNER_TEMP/blood/$variant" engines/blood/guard/fixtures/scratch.go
             sha256sum "$RUNNER_TEMP/blood/$variant"
           done
       - name: Check grants, scratch, interrupted shutdown and evidence retention
@@ -130,6 +138,9 @@ jobs:
           /usr/lib/llvm-18/bin/clang -Wall -Wextra -Werror engines/blood/guard/fixtures/children.c -o "$RUNNER_TEMP/blood/children"
           sha256sum "$RUNNER_TEMP/blood/children"
           python3 -I -B engines/blood/guard/reaping.py "$RUNNER_TEMP/blood"
+      - name: Require each control to object without its guard
+        if: ${{ !cancelled() && steps.senders.outcome == 'success' }}
+        run: python3 -I -B engines/blood/guard/missing.py "$RUNNER_TEMP/blood"
       - name: Observe original 60 + 5 second bounds with live and dead owners
         if: ${{ !cancelled() && steps.witness.outcome == 'success' }}
         run: |

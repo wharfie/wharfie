@@ -10,9 +10,9 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cuts import barrier, finished, hold, killed, parked
 from limits import OneWrite
-from live import (EntryAudit, NoRequests, Release, canonical, compose, config, decoded, evidence,
-                  frame, guard_image, journal, launch, make_start, ordinary, require, sample,
-                  signal_state, trial, wire_bytes)
+from live import (EntryAudit, HANDLED, NoRequests, Release, canonical, compose, config, decoded,
+                  evidence, frame, guard_image, journal, launch, make_start, ordinary, require,
+                  sample, signal_state, signals_withheld, trial, wire_bytes)
 from processes import Command, SETTING, guard_signals, until
 from reaping import blocked, child, wait_past
 
@@ -389,7 +389,7 @@ def restrictive_setup(options, failure):
     with trial(options, "restrictive-umask") as (t, files):
         obs = t.observer
         start = make_start(t.ids, t.path)
-        masks, errors, final = [], [], []
+        masks, errors, final, inherited = [], [], [], []
 
         def owner_mask(pid):
             status = Path(f"/proc/{pid}/status").read_text().splitlines()
@@ -405,6 +405,8 @@ def restrictive_setup(options, failure):
         def audit(pid, number, args):
             if pid not in obs.commands:
                 return
+            if number == 1 and not inherited:  # "ready", before preparation
+                inherited.append(signal_state(pid))
             if number == 95:  # umask
                 return lambda prior: masks.append((prior, args[0]))
             if number == 257 and ctypes.c_int(args[0]).value == -1:
@@ -413,15 +415,12 @@ def restrictive_setup(options, failure):
             if number in (60, 231):  # exit / exit_group, after prepare's error unwinds
                 final.append(owner_mask(pid))
 
-        watch = compose(barrier(t), EntryAudit((60, 95, 231, 257), audit))
+        watch = compose(barrier(t), EntryAudit((1, 60, 95, 231, 257), audit))
         prior = os.umask(0o777)
-        handler = signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
         try:
-            cmd = launch(t, start, argv=["prepared"], audit=watch)
+            with signals_withheld():
+                cmd = launch(t, start, argv=["prepared"], audit=watch)
         finally:
-            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-            signal.signal(signal.SIGTERM, handler)
             os.umask(prior)
         if failure:
             finished(cmd, 7)
@@ -431,8 +430,13 @@ def restrictive_setup(options, failure):
             modes()
             require(owner_mask(cmd.proc.pid) == 0o777 and not errors and not cmd.release.entered,
                     "prepared-umask")
-            # launch() checks the handler's own signal state at exec.
-            require(all(state & 1 << 14 for state in signal_state(cmd.release.guard)), "inherited-sigterm")
+            # With SIGCHLD ignored the kernel discards the guard's status.
+            # launch() checks the handler's own signal state at its exec.
+            (held, ignored), = inherited
+            require(held >= HANDLED == ignored, "inherited-signals")
+            for pid in (cmd.proc.pid, cmd.release.guard):
+                held, ignored = signal_state(pid)
+                require(held >= HANDLED and ignored == HANDLED-{signal.SIGCHLD}, "prepared-signals")
             obs.unpark(cmd.proc.pid)
             code, out, err = cmd.finish()
             require(code == 0 and out.startswith(b"ready\n+0 ") and not err, "restrictive-completion")
@@ -546,6 +550,83 @@ def interruption_held(options):
               "evidence retained", flush=True)
 
 
+def scratch_reply(start):
+    return frame(canonical(dict(protocol="wharfie.activity", protocolVersion=1, type="completed",
+                                result=None, attemptId=start["attemptId"], sequence=1)))
+
+
+def reserved_exit(options):
+    # The handler leaves a file and exits 121, the status of a child that
+    # refused before exec. Only that refusal may preserve the contents.
+    with trial(options, "exit-121") as (t, files):
+        obs = t.observer
+        start = make_start(t.ids, t.path)
+        host, reply = frame(canonical(start)), scratch_reply(start)
+        cmd = launch(t, start, audit=files)
+        finished(cmd, 10)
+        app, = obs.apps
+        obs.stopped(app, 121)
+        obs.ordinary_output(app, reply)
+        obs.check_no_reply(app, host)
+        facts = evidence(files.match(app, host+reply), host+reply, len(host))
+        cmd.release.confirm(app, facts)
+        require(facts["status"] == 121 << 8 and facts["group"] and facts["ended"] and facts["cleaned"]
+                and not facts["eligible"] and not list(t.root.iterdir()), "executed-121")
+        print("handler exit 121 after writing scratch: refused, contents and frames removed", flush=True)
+
+
+def residue(options, swap=False):
+    # Names that are not text, directories their owner cannot list or
+    # change, and links out of the tree. On swap a link takes the place of
+    # the first directory just before the guard pins it.
+    with trial(options, "residue") as (t, files):
+        obs = t.observer
+        start = make_start(t.ids, t.path)
+        host, reply = frame(canonical(start)), scratch_reply(start)
+        outside = t.witness / "outside"
+        outside.mkdir(0o700)
+        (outside / "kept").write_bytes(b"outside")
+        outside.chmod(0o500)
+        original = outside.stat()
+        swapped = []
+        pin = os.O_PATH | os.O_DIRECTORY
+
+        def replace(pid, number, args):
+            if swapped or not obs.apps or pid != obs.apps[0].parent or args[2] & pin != pin:
+                return
+            name = os.fsdecode(sample(pid, args[1], 256).split(b"\0")[0])
+            path = Path(os.readlink(f"/proc/{pid}/fd/{args[0]}")) / name
+            require(path.is_relative_to(t.root.resolve()) and stat.S_ISDIR(path.lstat().st_mode), "swap-site")
+            path.rename(path.with_name("moved"))
+            path.symlink_to(outside)
+            swapped.append(path.name)
+
+        cmd = launch(t, start, audit=compose(files, EntryAudit((257,), replace) if swap else None))
+        finished(cmd, 9 if swap else 0)
+        now = outside.stat()
+        require((now.st_ino, now.st_mode, now.st_nlink) == (original.st_ino, original.st_mode, original.st_nlink),
+                "outside-mode")
+        outside.chmod(0o700)
+        require([p.name for p in outside.iterdir()] == ["kept"]
+                and (outside / "kept").read_bytes() == b"outside", "outside-contents")
+        app, = obs.apps
+        obs.stopped(app, 0)
+        obs.ordinary_output(app, reply)
+        obs.check_no_reply(app, host)
+        raw = host+reply
+        facts = evidence(files.match(app, raw, retained="residue-source" if swap else None), raw, len(host))
+        cmd.release.confirm(app, facts)
+        require(facts["status"] == 0 and facts["group"] and facts["ended"]
+                and facts["cleaned"] == facts["eligible"] == (not swap), "residue-facts")
+        if swap:
+            name, = swapped
+            require((app.scratch / name).is_symlink() and (app.scratch / "moved").is_dir(), "residue-entries")
+        else:
+            require(not list(t.root.iterdir()), "residue-cleanup")
+        print(f"handler residue: raw names, modes 0500 and 0000, links; swapped={swap}, "
+              f"cleaned={facts['cleaned']}, outside directory unchanged", flush=True)
+
+
 def retained(options, stray):
     name = "stray" if stray else "retain"
     with trial(options, name) as (t, files):
@@ -645,5 +726,8 @@ if __name__ == "__main__":
     adopted_abort(regular)
     interrupted(config(root, "interrupt", "request"))
     interruption_held(config(root, "interrupt-hold", "request"))
+    reserved_exit(config(root, "probe", "exit-121"))
+    for swap in [False, True]:
+        residue(config(root, "probe", "residue"), swap)
     retained(config(root, "suffix"), False)
     retained(regular, True)

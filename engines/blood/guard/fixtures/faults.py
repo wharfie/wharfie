@@ -10,11 +10,36 @@ def replace(path, original, replacement):
     path.write_text(data.replace(original, replacement))
 
 
+# Each entry takes away one guard, or puts back the defect it replaced.
+# missing.py requires the corresponding control to object.
+MISSING = {
+    "late-join": ("collect.blood", "    if !report.owner.complete || !report.owner.timely ||",
+                  "    if !report.owner.timely { h.removable = true }\n"
+                  "    if !report.owner.complete || !report.owner.timely ||"),
+    "late-group": ("child.blood", "let cleaned = r.timely && ", "let cleaned = "),
+    "reserve": ("supervise.blood", "now < stop - SWEEP_RESERVE", "now < stop"),
+    "adopted": ("reap.blood", "|| r.adopted != 0 { h.removable", "{ h.removable"),
+    "mask": ("child.blood", " || Os.unblock() != 0", ""),
+    "sigpipe": ("child.blood", " || Os.disposition(13, 0) != 0", ""),
+    "sigterm": ("child.blood", "Os.disposition(15, 0) != 0 || ", ""),
+    "sigchld": ("owner.blood", " Os.disposition(17, 0) != 0 ||", ""),
+    "status": ("child.blood", "Os.seek(IMAGE, 0, 1) == ENTERED", "r.status != 121 * 256"),
+    "allowance": ("child.blood", "Os.seek(IMAGE, 0, 1) == ENTERED", "pid > 0"),
+    "names": ("linux.c", "    size_t size = strlen(item->d_name) + 1;",
+              "    for (const char *c = item->d_name; *c; c++) if (*c & 0x80) return -EILSEQ;\n"
+              "    size_t size = strlen(item->d_name) + 1;"),
+    "modes": ("linux.blood", " || Os.chmod_pin(pin, (info.mode & 4095) | 448) == 0", ""),
+    "follow": ("linux.blood", "ENTRY: i32 = 0x2b0000", "ENTRY: i32 = 0x290000"),
+}
+
 lib = Path(sys.argv[1]).resolve()
 if lib.is_relative_to(Path(__file__).resolve().parents[1]):
     raise ValueError("use a disposable build")
 fault = sys.argv[2]
-if fault == "signal":
+if fault in MISSING:
+    name, original, replacement = MISSING[fault]
+    replace(lib / name, original, replacement)
+elif fault == "signal":
     # Linux x64: a real EINVAL on the last negative-PGID kill. The direct
     # cleanup sweep and its signals, clocks, waits and proof stay untouched.
     replace(lib / "supervise.blood", "Os.signal(-pid, 9)", "Os.signal(-pid, 65)")
@@ -80,7 +105,7 @@ elif fault in ("setup", "setup-error"):
     replace(target, "Os.setpgid(0, 0)", "Os.setpgid(0, -1)")
     site = "activity(options, input, output, end)"
     replace(target, site, "let _ = Os.sleep_us(100000)\n        " + site)
-    replace(target, "close(IMAGE)", "close(IMAGE)\n    let _ = Os.sleep_us(10000)")
+    replace(target, "close(output)", "close(output)\n    let _ = Os.sleep_us(10000)")
     if fault == "setup-error":
         replace(target, "Os.signal(pid, 9)", "Os.signal(pid, 65)")
 elif fault == "wait":

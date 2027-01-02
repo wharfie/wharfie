@@ -40,11 +40,22 @@ int wf_guard_unlink(int dir, const char *s, size_t n, int flags) {
     return unlinkat(dir, s, flags) < 0 ? -errno : 0;
 }
 
-const char *wf_guard_next(DIR *d, int *error) {
+// The exact name with its NUL, or zero at the end of the directory.
+ssize_t wf_guard_next(DIR *d, char *s, size_t n) {
     errno = 0;
     struct dirent *item = readdir(d);
-    *error = errno;
-    return item ? item->d_name : NULL;
+    if (!item) return -errno;
+    size_t size = strlen(item->d_name) + 1;
+    if (size > n) return -ENAMETOOLONG;
+    memcpy(s, item->d_name, size);
+    return size;
+}
+
+// fchmod refuses an O_PATH descriptor. Its procfs link is the same inode.
+int wf_guard_chmod_pin(int pin, unsigned mode) {
+    char path[32];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", pin);
+    return chmod(path, mode) < 0 ? -errno : 0;
 }
 
 ssize_t wf_guard_random(void *dst, size_t n) { return getrandom(dst, n, 0); }

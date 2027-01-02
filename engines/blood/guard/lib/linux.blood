@@ -9,10 +9,11 @@ pub extern service Os {
     fn rename(dir: i32, src: [u8], dst: [u8], flags: u32) -> i32 = "wf_guard_rename"
     fn unlink(dir: i32, path: [u8], flags: i32) -> i32 = "wf_guard_unlink"
     fn stream(fd: i32) -> Option<Stream> = "fdopendir"
-    fn next(d: Stream, mut error: i32) -> Option<std.ffi.CStr> = "wf_guard_next"
+    fn next(d: Stream, mut dst: [u8]) -> i64 = "wf_guard_next"
     fn end(d: Stream) -> i32 = "closedir"
     fn random(mut dst: [u8]) -> i64 = "wf_guard_random"
     fn chmod(fd: i32, mode: u32) -> i32 = "fchmod"
+    fn chmod_pin(pin: i32, mode: u32) -> i32 = "wf_guard_chmod_pin"
     fn memfd(name: std.ffi.CStr, flags: u32) -> i32 = "memfd_create"
     fn fcntl(fd: i32, op: i32, arg: i32) -> i32 = "wf_guard_fcntl"
     fn seek(fd: i32, offset: i64, whence: i32) -> i64 = "lseek"
@@ -56,6 +57,7 @@ priv const STALL: i64 = 5000 * MS
 priv const CLEANUP: i64 = 5000 * MS
 priv const DIRECTORY: i32 = 0xb0000 // RDONLY | DIRECTORY | NOFOLLOW | CLOEXEC
 priv const REFERENCE: i32 = 0x2a0000 // PATH | NOFOLLOW | CLOEXEC
+priv const ENTRY: i32 = 0x2b0000 // PATH | DIRECTORY | NOFOLLOW | CLOEXEC
 priv const NOREPLACE: u32 = 1
 priv const PEEK: i32 = 16777221 // WNOWAIT | WNOHANG | WEXITED
 priv const ADD_SEALS: i32 = 1033
@@ -200,9 +202,20 @@ priv fn remove_scratch(dir: i32, scratch: i32, budget: u64, end: i64) -> bool ne
     absent(dir, name) && scratch_gone(dir, scratch)
 }
 
+// The application can remove its own access to a directory. Restore the
+// owner's through the pin, never by name, and only for our own directory on
+// the same filesystem as the one that held it.
+priv fn enterable(dir: i32, pin: i32) -> bool needs { Os, stage.Files } {
+    let parent = inode(dir) ?? return false
+    let info = inode(pin) ?? return false
+    if (info.mode & 0xf000) != 0x4000 || info.dev != parent.dev { return false }
+    (info.mode & 448) == 448 || Os.chmod_pin(pin, (info.mode & 4095) | 448) == 0
+}
+
 // Only allow removals after observed group exit. Never follow an
-// application-created link. Bound even a deep tree.
-priv fn empty(dir: i32, depth: u64, mut left: u64, end: i64) -> bool needs { Os } {
+// application-created link. Bound even a deep tree. A name is any bytes:
+// pass it back exactly as read, never through text.
+priv fn empty(dir: i32, depth: u64, mut left: u64, end: i64) -> bool needs { Os, stage.Files } {
     if depth == 0 || !before(end) { return false }
     let fd = Os.open(dir, ".\u{0}", DIRECTORY, 0)
     if fd < 0 { return false }
@@ -210,22 +223,20 @@ priv fn empty(dir: i32, depth: u64, mut left: u64, end: i64) -> bool needs { Os 
     if stream is .None { close(fd) }
     let d = stream ?? return false
     defer { let _ = Os.end(d) }
-    let rc: i32 = 0
+    let data: Vec<u8> = Vec.filled(256, 0)
     loop {
-        let item = Os.next(d, mut rc) ?? break
-        let name = item.to_str() ?? return false
-        if name == "." || name == ".." { continue }
+        let n = Os.next(d, mut data)
+        if n <= 0 { return n == 0 }
+        let path = data[0..n.to_u64()]
+        if equals(path, ".\u{0}") || equals(path, "..\u{0}") { continue }
         if left == 0 || !before(end) { return false }
         left -= 1
-        let path = "$name\u{0}"
         let removed = Os.unlink(dir, path, 0)
         if removed == 0 { continue }
         if removed != -21 { return false } // EISDIR
-        let child = Os.open(dir, path, DIRECTORY, 0)
-        if child < 0 { return false }
-        let ok = empty(child, depth - 1, mut left, end)
+        let child = Os.open(dir, path, ENTRY, 0)
+        let ok = enterable(dir, child) && empty(child, depth - 1, mut left, end)
         close(child)
         if !ok || Os.unlink(dir, path, 512) != 0 { return false }
     }
-    rc == 0
 }

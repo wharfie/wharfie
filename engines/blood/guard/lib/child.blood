@@ -12,6 +12,11 @@ priv const PROOF: i32 = 9
 priv const FRAMES: i32 = 10
 priv const SCRATCH: i32 = 11
 
+// The guard and its child share the position of IMAGE, zero before fork.
+// The child moves it just before exec, and back if exec returns. The new
+// image has its own open file description and no descriptor for this one.
+priv const ENTERED: i64 = 1
+
 priv fn token_bytes(end: i64) -> Option<Token> needs { Os } fails { stage.Error } {
     let data: Vec<u8> = Vec.filled(TOKEN_SIZE, 0)
     loop {
@@ -70,8 +75,10 @@ priv fn activity(options: Launch, input: i32, output: i32, end: i64) needs { Os,
         !fresh(DIR, SCRATCH, end) ||
         Os.close_range(3, 5, 0) != 0 || Os.close_range(7, std.u32.MAX, 0) != 0 ||
         Os.fcntl(IMAGE, 2, 1) != 0 || Os.disposition(13, 0) != 0 ||
-        Os.disposition(15, 0) != 0 || Os.unblock() != 0 || !before(end) { return }
+        Os.disposition(15, 0) != 0 || Os.unblock() != 0 || !before(end) ||
+        Os.seek(IMAGE, ENTERED, 0) != ENTERED { return }
     let _ = Os.image(IMAGE, options.path, "WHARFIE_NATIVE_MODE=activity\u{0}", options.setting, 4096)
+    let _ = Os.seek(IMAGE, 0, 0)
 }
 
 priv fn record(p: Pump, r: Reaps, token: Token, start: [u8], end: i64, cleaned: bool) -> u8 needs { Os } {
@@ -123,7 +130,8 @@ priv fn supervise(options: Launch, input: i32, writer: i32, reader: i32,
         wire: Sequence { attempt: move attempt }, data: std.bytes.Bytes.new(),
         write_end: token.since + STALL
     }
-    if !linked(SPOOL, options.name, DIR, FRAMES) || !fresh(DIR, SCRATCH, p.write_end) { return 112 }
+    if !linked(SPOOL, options.name, DIR, FRAMES) || !fresh(DIR, SCRATCH, p.write_end) ||
+        Os.seek(IMAGE, 0, 0) != 0 { return 112 }
     let pid = Os.fork()
     if pid == 0 {
         activity(options, input, output, end)
@@ -132,7 +140,6 @@ priv fn supervise(options: Launch, input: i32, writer: i32, reader: i32,
     if pid < 0 { return 113 }
     close(input)
     close(output)
-    close(IMAGE)
     if Os.setpgid(pid, pid) != 0 && Os.getpgid(pid) != pid {
         reject(mut p, Os.now())
         p.forced = true
@@ -142,10 +149,11 @@ priv fn supervise(options: Launch, input: i32, writer: i32, reader: i32,
     let stop = monitor(pid, reader, writer, frame, token, mut p)
     let r = finish(pid, reader, stop, end, mut p)
     close(reader)
-    let left: u64 = 4096
     // A pre-exec refusal can mean the child found unexpected contents.
-    // Preserve those contents even if the path and mode still match.
-    if r.status == 121 * 256 { left = 0 }
+    // Preserve those contents even if the path and mode still match. The
+    // status cannot tell: an application can also exit 121.
+    let left: u64 = if Os.seek(IMAGE, 0, 1) == ENTERED { 4096 } else { 0 }
+    close(IMAGE)
     let cleaned = r.timely && linked(SPOOL, options.name, DIR, FRAMES) &&
         remove_scratch(DIR, SCRATCH, left, stop) && before(stop)
     record(p, r, token, frame, stop, cleaned)

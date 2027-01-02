@@ -111,6 +111,13 @@ acknowledgement, **before** preparation. No fixture marker proves a commit.
   mode and witness setting, new process group, private 0700 cwd, umask 077,
   blocking pipes on 0/1 and null stderr. The guard independently supervises
   through owner death. It never opens the ledger.
+  The guard and its child share the position of the sealed image (guard fd 6).
+  The guard sets it to zero before fork. The child sets it to one immediately
+  before `execveat`, and back to zero if that call returns. Cleanup may remove
+  scratch contents only at one, which includes a child killed inside exec.
+  Exit status cannot decide this: a handler may also exit 121, the child's
+  refusal status. The handler inherits no descriptor for the image and exec
+  opens a separate file description, so the handler cannot move the position.
 * [The pump](lib/supervise.blood) counts actual accepted start bytes and
   drains stdout concurrently. A held group gets the full 60 s from the
   receipt bound. The watchdog targets TERM 200 ms later, moving it up
@@ -155,9 +162,15 @@ acknowledgement, **before** preparation. No fixture marker proves a commit.
   Verify that name against the pin **before** clearing contents and again
   before `rmdir`. Never `rmdir` the public name. On mismatch try to restore
   the detached entry without replacement and refuse cleanup credit. Require
-  zero links on the original and absence of both names. The owner rechecks
-  the original pin and public name. The published `frames` name stays stable
-  through capture and unlink, including the [driver's checks](../../../conformance/v1/driver/private_facts.py).
+  zero links on the original and absence of both names. Entry names are raw
+  bytes, never decoded. An application can leave subdirectories without
+  owner access, such as mode 0500 or 0000. Pin each one with
+  `O_PATH|O_DIRECTORY|O_NOFOLLOW`, require our own directory on its parent's
+  filesystem, and restore only the missing owner bits through that pin. A
+  refusal can leave these bits restored. Scratch itself must still have
+  exact mode 0700. The owner rechecks the original pin and public name. The
+  published `frames` name stays stable through capture and unlink, including
+  the [driver's checks](../../../conformance/v1/driver/private_facts.py).
   This requires exclusive control of the private spool: no competing writer
   may enumerate and mutate unpublished names, the detached tree, `frames`
   or its parent during removal. Linux has no inode-conditional `rmdir`.
@@ -224,9 +237,10 @@ or private transcripts are checked in or uploaded.
 | [verify.py](verify.py) | Compare the returned terminal and all three digests. Reject malformed anchors, noncanonical starts, mismatched terminal attempts and missing exit facts before classifying foreign starts. Check failure shapes, exact log and raw limits. |
 | [live.py](live.py) | Locked external [handler](../../../conformance/v1/driver/witness.go), capture, verify, large start, all 21 linked variants on both builds, including pressure, one-write request pairs and no effects. |
 | [cuts.py](cuts.py) | Preclaim abort and replacement, sealed launch, death at delivery cuts, real capture arm ignored vs consumed, nested scratch cleanup, withheld exit and three real 60 s watchdogs (live, dead, delayed send and fork). |
-| [boundaries.py](boundaries.py) | Queued and late grants, empty pipe at expiry, over-wide bracket, scratch refill between fork and exec, setup under umask `0777`, substitutions through removal, incomplete join, failed group setup, interrupted escalation and evidence retention. |
+| [boundaries.py](boundaries.py) | Queued and late grants, empty pipe at expiry, over-wide bracket, scratch refill between fork and exec, setup under umask `0777`, substitutions through removal, incomplete join, failed group setup, interrupted escalation and evidence retention. [Scratch handlers](fixtures/scratch.go) exit 121 after writing, or leave raw names, inaccessible directories and outside links. |
 | [limits.py](limits.py) | Held-open request alone, terminal hang, blocked start, header write during a parked read, five full-size logs and raw exhaustion, one byte short and exact fit. [Additional senders](fixtures/control.go) are separate from the driver witness. |
 | [reaping.py](reaping.py) | Delayed terminal read and zero exit, queued suffix past shutdown, late waits, missing EOF, changed evidence, guard death, pending helper with live and dead owner. For [129 live helpers](fixtures/children.c), independently time the guard's first `waitid` return showing leader exit through `ECHILD` and group disappearance within five seconds, including a held first exit. |
+| [missing.py](missing.py) | Take away one guard per disposable build. Each corresponding control must object, for its stated reason: late joins and group probes, the reserved second, adoption on abort, handler signals, the owner's `SIGCHLD` reset, exec evidence in both directions, raw names, restored modes and no-follow pins. |
 
 The standalone worker probe supplies the complete fixture body on stdin
 without an epoch. The driver matches its digest to the sealed start. Return
@@ -245,9 +259,10 @@ before group KILL and the first consuming wait. If every peek after TERM is
 interrupted, require the direct KILL and `ECHILD` within the reserved final
 second. An extra child reaped by the owner, before or after release, a late
 join or a recorder suffix following an otherwise valid terminal must block
-cleanup even with matching counts and digests. Start one owner with SIGTERM
-blocked and ignored; every handler exec must have an empty signal mask and
-default SIGPIPE and SIGTERM. The fault copies run only in the probe.
+cleanup even with matching counts and digests. Start one owner with SIGPIPE,
+SIGTERM and SIGCHLD blocked and ignored. Preparation must restore default
+SIGCHLD, and every handler exec must have an empty signal mask and default
+dispositions for all three. The fault copies run only in the probe.
 
 This requires procfs, `openat2`, `renameat2(RENAME_NOREPLACE)`, executable memfds, seals, `close_range`,
 user xattrs and local filesystem sync. Trusted handlers must stay in their
