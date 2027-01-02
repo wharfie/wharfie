@@ -87,7 +87,7 @@ jobs:
           cp ../observe/direct.blood ../lib/direct.blood
           build probe
           echo "::notice title=Consumer SHA-256::plain=$(sha256sum "$root/plain" | cut -d' ' -f1) probe=$(sha256sum "$root/probe" | cut -d' ' -f1)"
-          for fault in wait signal interrupt suffix cutoff transfer setup setup-error open-attempt mkdir-scratch open-scratch join; do
+          for fault in wait signal interrupt interrupt-hold suffix cutoff transfer setup setup-error open-attempt mkdir-scratch open-scratch join; do
             cp -R "$root/guard" "$root/$fault-build"
             cd "$root/$fault-build/probe"
             python3 -I -B "$GITHUB_WORKSPACE/engines/blood/guard/fixtures/faults.py" ../lib "$fault"

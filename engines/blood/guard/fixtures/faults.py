@@ -18,10 +18,11 @@ if fault == "signal":
     # Linux x64: a real EINVAL on the last negative-PGID kill. The direct
     # cleanup sweep and its signals, clocks, waits and proof stay untouched.
     replace(lib / "supervise.blood", "Os.signal(-pid, 9)", "Os.signal(-pid, 65)")
-elif fault == "interrupt":
+elif fault in ("interrupt", "interrupt-hold"):
     # Interrupt just the first peek after a successful group TERM. The
     # observer holds the marker on the guard's null stderr across KILL time.
     # Leave the Blood pump, clock, all subsequent peeks and waits unchanged.
+    # The hold variant interrupts every peek until the first consuming wait.
     target = lib / "linux.c"
     replace(target, "int wf_guard_signal(int pid, int sig) { return kill(pid, sig) < 0 ? -errno : 0; }",
             """static int interrupt_peek;
@@ -30,13 +31,19 @@ int wf_guard_signal(int pid, int sig) {
     if (pid < 0 && sig == SIGTERM) interrupt_peek = -pid;
     return 0;
 }""")
-    replace(target, "    siginfo_t info = {0};",
-            """    if (pid == interrupt_peek) {
+    if fault == "interrupt":
+        replace(target, "    siginfo_t info = {0};",
+                """    if (pid == interrupt_peek) {
         interrupt_peek = 0;
         if (write(2, "!", 1) != 1) return -EIO;
         return -EINTR;
     }
     siginfo_t info = {0};""")
+    else:
+        replace(target, "    siginfo_t info = {0};",
+                "    if (pid == interrupt_peek) return -EINTR;\n    siginfo_t info = {0};")
+        site = "    int rc = waitpid(pid, status, options);"
+        replace(target, site, "    interrupt_peek = 0;\n" + site)
 elif fault == "suffix":
     # A faulty recorder counts a byte after a genuine, parsed terminal.
     # Both digests and both counts agree; only full readback can reject it.

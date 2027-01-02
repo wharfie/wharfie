@@ -147,9 +147,9 @@ acknowledgement, **before** preparation. No fixture marker proves a commit.
   one before closing the pipe. Only EOF selects this path. The guard exits
   leaving cleanup to the owner, which requires the guard's actual wait and
   `ECHILD` before deletion or acknowledgement. On unmarked EOF the guard
-  cleans up independently after owner death. A crash during an explicit
-  abort can leave private residue. Pre-release cleanup permits only empty
-  scratch.
+  cleans up independently after owner death. An owner crash before readiness
+  or during an explicit abort can leave private residue. Pre-release cleanup
+  permits only empty scratch.
 * After checking the published scratch binding, atomically rename `scratch`
   without replacement to a fresh random 128-bit name in its private parent.
   Verify that name against the pin **before** clearing contents and again
@@ -241,10 +241,13 @@ change one exercise at a time: a shorter preparation or primary owner wait,
 a delayed read observation, or real invalid syscall arguments during
 directory setup, group setup, shutdown or owner join. An interrupted
 `waitid` after TERM must leave time to retry the non-consuming wait
-before group KILL and the first consuming wait. The final second stays
-reserved for the direct sweep. An extra child reaped by the owner or a
-recorder suffix following an otherwise valid terminal must block cleanup
-even with matching counts and digests. These copies run only in the probe.
+before group KILL and the first consuming wait. If every peek after TERM is
+interrupted, require the direct KILL and `ECHILD` within the reserved final
+second. An extra child reaped by the owner, before or after release, a late
+join or a recorder suffix following an otherwise valid terminal must block
+cleanup even with matching counts and digests. Start one owner with SIGTERM
+blocked and ignored; every handler exec must have an empty signal mask and
+default SIGPIPE and SIGTERM. The fault copies run only in the probe.
 
 This requires procfs, `openat2`, `renameat2(RENAME_NOREPLACE)`, executable memfds, seals, `close_range`,
 user xattrs and local filesystem sync. Trusted handlers must stay in their

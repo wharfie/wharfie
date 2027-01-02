@@ -51,6 +51,12 @@ def trial(options, name):
             obs.close()
 
 
+def signal_state(pid):
+    """Blocked and ignored masks. Signal n is bit n-1."""
+    state = dict(row.split(":", 1) for row in Path(f"/proc/{pid}/status").read_text().splitlines())
+    return int(state["SigBlk"], 16), int(state["SigIgn"], 16)
+
+
 def guard_image(t, pid):
     proc = Path(f"/proc/{pid}")
     require((proc / "exe").samefile(t.stage / "engine") and
@@ -125,6 +131,10 @@ def launch(t, start, *, audit=None, offer=False, cuts=(), argv=()):
                 and obs.parents[app.parent] == owner.proc.pid and obs.release_info[app.pid] is grant
                 and grant.attempt == start["attemptId"] and grant.digest == sha(frame(body)),
                 "prepared-parent")
+        # Still at the exec stop. The guard ignores SIGPIPE and can inherit
+        # a blocked or ignored SIGTERM; neither may reach the handler.
+        blocked, ignored = signal_state(app.pid)
+        require(not blocked and not ignored & (1 << 12 | 1 << 14), "handler-signals")
 
     obs.check_start = fork
     obs.dispatch = dispatch

@@ -12,7 +12,7 @@ from cuts import barrier, finished, hold, killed, parked
 from limits import OneWrite
 from live import (EntryAudit, NoRequests, Release, canonical, compose, config, decoded, evidence,
                   frame, guard_image, journal, launch, make_start, ordinary, require, sample,
-                  trial, wire_bytes)
+                  signal_state, trial, wire_bytes)
 from processes import Command, SETTING, guard_signals, until
 from reaping import blocked, child, wait_past
 
@@ -415,9 +415,13 @@ def restrictive_setup(options, failure):
 
         watch = compose(barrier(t), EntryAudit((60, 95, 231, 257), audit))
         prior = os.umask(0o777)
+        handler = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
         try:
             cmd = launch(t, start, argv=["prepared"], audit=watch)
         finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+            signal.signal(signal.SIGTERM, handler)
             os.umask(prior)
         if failure:
             finished(cmd, 7)
@@ -427,6 +431,8 @@ def restrictive_setup(options, failure):
             modes()
             require(owner_mask(cmd.proc.pid) == 0o777 and not errors and not cmd.release.entered,
                     "prepared-umask")
+            # launch() checks the handler's own signal state at exec.
+            require(all(state & 1 << 14 for state in signal_state(cmd.release.guard)), "inherited-sigterm")
             obs.unpark(cmd.proc.pid)
             code, out, err = cmd.finish()
             require(code == 0 and out.startswith(b"ready\n+0 ") and not err, "restrictive-completion")
@@ -494,6 +500,52 @@ def interrupted(options):
         print("interrupted peek after TERM: group KILL before wait, ECHILD, EOF and cleanup", flush=True)
 
 
+def interruption_held(options):
+    # Every peek after TERM is interrupted until the first consuming wait.
+    # Without a leader observation there is no group KILL. The retry must
+    # still yield the last second for a direct KILL, reap and ECHILD.
+    with trial(options, "interrupted-hold") as (t, files):
+        obs = t.observer
+        start = make_start(t.ids, t.path)
+        host = frame(canonical(start))
+        reply = wire_bytes("effect-request", t.path, start["attemptId"])[:271]
+        output = OneWrite(obs, reply)
+        signals, waits = [], []
+
+        def observe(pid, number, args):
+            if pid != cmd.release.guard:
+                return
+            at = time.monotonic_ns()
+            if number == 61:
+                return lambda rc: waits.append((rc, at))
+            if args[1]:
+                target = ctypes.c_int(args[0]).value
+                return lambda rc: signals.append((target, args[1], rc, at))
+
+        cmd = launch(t, start, argv=["ordinary"],
+                     audit=compose(files, output, guard_signals(obs), EntryAudit((61, 62), observe)))
+        require(blocked(cmd)[:5] == [0, 0, 0, 0, True], "interrupted-owner")
+        app, = obs.apps
+        first = output.confirm(app, -9)
+        obs.check_no_reply(app, host)
+        raw = host+reply
+        facts = evidence(files.match(app, raw, retained="interrupted-hold"), raw, len(host))
+        stop = int(facts["shutdownBy"])
+        term, kill = signals
+        require(term[:3] == (-app.group, 15, 0) and kill[:3] == (app.pid, 9, 0)
+                and stop == int(facts["rejected"])+5_000_000_000
+                and term[3] < stop-1_000_000_000 <= waits[0][1] <= kill[3] < stop
+                and [rc for rc, _ in waits if rc] == [app.pid, -10]
+                and obs.exit_times[app.parent] <= first+5, "reserved-sweep")
+        require(int(facts["kill"]) == 0 and facts["status"] == 9 and facts["forced"]
+                and facts["sweep"] and facts["signalled"] == 1 and facts["empty"]
+                and facts["groupExited"] and facts["stdoutEnded"] and app.scratch.is_dir()
+                and not any(facts[k] for k in ("eligible", "group", "ended", "cleaned")),
+                "interrupted-sweep")
+        print("interrupted peeks held: no blind group KILL, direct KILL and ECHILD in the reserved second, "
+              "evidence retained", flush=True)
+
+
 def retained(options, stray):
     name = "stray" if stray else "retain"
     with trial(options, name) as (t, files):
@@ -542,6 +594,29 @@ def incomplete_join(options):
         print("abort: guard waited, ECHILD unconfirmed on both sweeps; no deletion or ACK", flush=True)
 
 
+def adopted_abort(options):
+    # Complete ECHILD and an empty, correctly bound scratch do not excuse
+    # an unexpected child, even when no grant was ever sent.
+    with trial(options, "abort-stray") as (t, files):
+        obs = t.observer
+        changes = []
+
+        def removal(pid, number, args):
+            if cmd.release.guard:
+                changes.append(number)
+
+        cmd = launch(t, make_start(t.ids, t.path), argv=["abort-stray"], audit=EntryAudit((263, 316), removal))
+        finished(cmd, 9)
+        guard = cmd.release.guard
+        extra, = [p for p, parent in obs.parents.items() if parent == cmd.proc.pid and p != guard]
+        directory, = t.root.iterdir()
+        require(obs.exits[guard] == 0 and obs.exits[extra] in (0, -9) and not obs.adopted
+                and not obs.apps and not cmd.release.entered and not changes
+                and (directory/"scratch").is_dir() and (directory/"frames").read_bytes() == b"",
+                "adopted-abort")
+        print("abort: unexpected child reaped by the owner; no deletion or ACK", flush=True)
+
+
 if __name__ == "__main__":
     root = Path(sys.argv[1])
     regular = config(root, "probe")
@@ -567,6 +642,8 @@ if __name__ == "__main__":
     restrictive_setup(regular, False)
     restrictive_setup(config(root, "open-scratch"), True)
     incomplete_join(config(root, "join"))
+    adopted_abort(regular)
     interrupted(config(root, "interrupt", "request"))
+    interruption_held(config(root, "interrupt-hold", "request"))
     retained(config(root, "suffix"), False)
     retained(regular, True)

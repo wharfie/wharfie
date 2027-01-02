@@ -18,16 +18,17 @@ priv fn run(trial: str) -> u8 needs { guard.Os, stage.Files, std.sys.Stdio, std.
     let h = guard.prepare(app, spool, settings) ?? return 7
     defer { let _ = guard.cleanup(mut h) }
     hit(trial, "prepared")?
-    if trial == "abort" {
-        if !guard.cleanup(mut h) { return 9 }
-        return 12
-    }
     // Exercise an unexpected extra wait in the owner's adoption sweep.
-    // The observer confirms this child has exited before freeing the app.
-    if trial == "stray" {
+    // After release the observer confirms this child has exited before
+    // freeing the app. On abort the sweep can also signal it first.
+    if trial == "stray" || trial == "abort-stray" {
         let child = guard.Os.fork()
         if child < 0 { return 7 }
         if child == 0 { guard.Os.exit(0) }
+    }
+    if trial == "abort" || trial == "abort-stray" {
+        if !guard.cleanup(mut h) { return 9 }
+        return 12
     }
     try {
         guard.check(h)?

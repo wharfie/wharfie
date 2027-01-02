@@ -408,7 +408,10 @@ def delayed(options, name):
                         "replacement-unlink")
         else:
             raw = frame(canonical(start))+reply
-            facts = evidence(files.match(app, raw), raw, len(raw)-len(reply))
+            # An eligible receipt cannot buy removal after a late owner join,
+            # nor can a late group probe. A confirmed rejection may be removed.
+            kept = None if name == "late-exit" else "late-retention"
+            facts = evidence(files.match(app, raw, retained=kept), raw, len(raw)-len(reply))
             if name in ("late-guard", "late-empty"):
                 require(not timely and facts["eligible"] and facts["group"], "late-acceptance")
             elif name == "late-group":
